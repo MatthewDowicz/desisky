@@ -53,6 +53,28 @@ CONDITIONING_COLS = {
 }
 
 
+def _drop_nonfinite_rows(flux, conditioning, metadata):
+    """Drop rows with NaN/Inf conditioning from all three arrays together.
+
+    ``flux``, ``conditioning`` and ``metadata`` describe the same exposures
+    row for row, so one mask is applied to all of them.
+
+    Returns
+    -------
+    flux, conditioning, metadata
+        The inputs unchanged if every conditioning value is finite.
+        Otherwise the surviving rows, with the metadata index reset.
+    """
+    finite_mask = np.isfinite(conditioning).all(axis=1)
+    n_bad = (~finite_mask).sum()
+    if n_bad > 0:
+        print(f"  Removing {n_bad} rows with NaN/Inf values")
+        flux = flux[finite_mask]
+        conditioning = conditioning[finite_mask]
+        metadata = metadata.loc[finite_mask].reset_index(drop=True)
+    return flux, conditioning, metadata
+
+
 def make_ldm_epoch_callback(
     vae, wavelength, flux, conditioning, val_idx,
     scaler, config, conditioning_cols, viz_every,
@@ -324,13 +346,10 @@ def main():
             metadata = add_ecliptic_coordinates(metadata)
             conditioning = metadata[cond_cols].to_numpy().astype(np.float32)
 
-            # Remove NaN/Inf rows
-            finite_mask = np.isfinite(conditioning).all(axis=1)
-            n_bad = (~finite_mask).sum()
-            if n_bad > 0:
-                print(f"  Removing {n_bad} rows with NaN/Inf values")
-                flux = flux[finite_mask]
-                conditioning = conditioning[finite_mask]
+            # Remove NaN/Inf rows from flux, conditioning and metadata alike
+            flux, conditioning, metadata = _drop_nonfinite_rows(
+                flux, conditioning, metadata,
+            )
         else:
             sys.exit(f"Unsupported file format '{ext}'. Use .npz, .fits, or .csv")
 
@@ -351,13 +370,9 @@ def main():
         conditioning = metadata[cond_cols].to_numpy().astype(np.float32)
 
         # Remove rows with NaN/Inf in conditioning columns
-        finite_mask = np.isfinite(conditioning).all(axis=1)
-        n_bad = (~finite_mask).sum()
-        if n_bad > 0:
-            print(f"  Removing {n_bad} rows with NaN/Inf values")
-            flux = flux[finite_mask]
-            conditioning = conditioning[finite_mask]
-            metadata = metadata.loc[finite_mask].reset_index(drop=True)
+        flux, conditioning, metadata = _drop_nonfinite_rows(
+            flux, conditioning, metadata,
+        )
 
         print(f"  Loaded {len(metadata):,} {variant} spectra")
 

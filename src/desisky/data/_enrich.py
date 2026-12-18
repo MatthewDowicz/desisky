@@ -427,7 +427,9 @@ def attach_solar_flux(
     Returns
     -------
     pd.DataFrame
-        Copy of metadata with updated SOLFLUX column
+        Copy of metadata with updated SOLFLUX column. Rows are in the same
+        order as the input and keep the input index, so the result stays
+        aligned with any flux array paired row-for-row with ``metadata``.
 
     Examples
     --------
@@ -449,6 +451,8 @@ def attach_solar_flux(
     -----
     - Uses pandas merge_asof for efficient nearest-time matching
     - Returns a copy; original metadata is not modified
+    - Row order, index and all other columns are returned unchanged, whether
+      or not the observations are in chronological order
     - Unmatched exposures will have NaN in SOLFLUX column
     - Solar flux units are in solar flux units (sfu): 10^-22 W·m^-2·Hz^-1
     """
@@ -464,49 +468,55 @@ def attach_solar_flux(
     if solar_flux_df is None:
         solar_flux_df = load_solar_flux(download=download, verify=True)
 
-    # Make copies to avoid mutating originals
+    # Make copies to avoid mutating originals. ``meta`` is never sorted or
+    # merged, so it keeps the caller's row order, index, columns and dtypes.
     meta = metadata.copy()
     sol = solar_flux_df[[solar_time_col, solar_flux_col]].dropna().copy()
 
-    # Convert MJD to datetime (UTC)
-    meta["datetime"] = pd.to_datetime(
+    # Convert MJD to datetime (UTC), aligning datetime resolutions for pandas
+    # merge_asof compatibility
+    obs_time = pd.to_datetime(
         meta[mjd_col],
         origin="1858-11-17",
         unit="D"
-    )
-
-    # Align datetime resolutions for pandas merge_asof compatibility
-    meta["datetime"] = meta["datetime"].astype("datetime64[us]")
+    ).astype("datetime64[us]")
     sol[solar_time_col] = sol[solar_time_col].astype("datetime64[us]")
 
-    # Sort for merge_asof (required)
-    meta.sort_values("datetime", inplace=True)
-    sol.sort_values(solar_time_col, inplace=True)
+    # merge_asof requires both sides sorted by time. The caller's spectra stay
+    # in their original order, so the metadata itself must not be reordered:
+    # sort a lookup table that holds only each row's position and time.
+    lookup = pd.DataFrame({
+        "_row": np.arange(len(meta)),
+        "_obs_time": obs_time.to_numpy(),
+    }).sort_values("_obs_time", kind="stable")
+    sol = sol.sort_values(solar_time_col)
+    sol.columns = ["_solar_time", "_solar_flux"]
 
     # Nearest-time merge
-    merged = pd.merge_asof(
-        meta,
+    matched = pd.merge_asof(
+        lookup,
         sol,
-        left_on="datetime",
-        right_on=solar_time_col,
+        left_on="_obs_time",
+        right_on="_solar_time",
         direction="nearest",
         tolerance=pd.Timedelta(time_tolerance)
     )
 
     # Statistics
-    n_total = len(merged)
-    n_unmatched = merged[solar_flux_col].isna().sum()
+    n_total = len(matched)
+    n_unmatched = matched["_solar_flux"].isna().sum()
     if verbose:
         print(
             f"Matched solar-flux values for {n_total - n_unmatched} / {n_total} "
             f"exposures (tolerance = {time_tolerance})."
         )
 
-    # Update SOLFLUX column and cleanup
-    merged["SOLFLUX"] = merged[solar_flux_col]
-    merged.drop(columns=[solar_flux_col, "datetime"], inplace=True)
+    # Put the matches back in the original row order and assign by position,
+    # so the metadata index (which may hold duplicate labels) plays no part.
+    matched = matched.sort_values("_row", kind="stable")
+    meta["SOLFLUX"] = matched["_solar_flux"].array
 
-    return merged
+    return meta
 
 
 def add_galactic_coordinates(
