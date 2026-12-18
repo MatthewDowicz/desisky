@@ -396,6 +396,7 @@ def test_data_module_exports_all_expected_symbols():
         "compute_vband_magnitudes",
         "load_eclipse_catalog",
         "compute_eclipse_fraction",
+        "compute_eclipse_overlap",
         "load_solar_flux",
         "attach_solar_flux",
         "add_galactic_coordinates",
@@ -411,7 +412,7 @@ def test_data_module_all_matches_exports():
     from desisky import data
 
     assert hasattr(data, "__all__")
-    assert len(data.__all__) == 23  # Includes spectral extraction + quality filter exports
+    assert len(data.__all__) == 24  # Includes spectral extraction + quality filter exports
 
     for symbol in data.__all__:
         assert hasattr(data, symbol), f"__all__ contains {symbol} but it's not exported"

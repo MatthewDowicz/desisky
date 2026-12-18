@@ -201,7 +201,7 @@ All data is automatically enriched with computed columns on load (v1.0 only):
 | Column | Description |
 |--------|-------------|
 | `SKY_MAG_V_SPEC` | V-band AB magnitude computed from the spectrum via speclite |
-| `ECLIPSE_FRAC` | Lunar eclipse umbral coverage fraction (0-1) |
+| `ECLIPSE_FRAC` | Fraction of the lunar disk inside Earth's umbra, averaged over the exposure (0-1) |
 | `SOLFLUX` | Daily 10.7 cm solar flux (sfu) |
 | `GALLON`, `GALLAT` | Galactic coordinates (from TILERA/TILEDEC) |
 | `ECLLON`, `ECLLAT` | Ecliptic coordinates (from TILERA/TILEDEC) |
@@ -212,7 +212,8 @@ The individual enrichment functions are also available for standalone use:
 from desisky.data import (
     compute_vband_magnitudes,    # V-band magnitudes from spectra
     load_eclipse_catalog,        # NASA lunar eclipse catalog
-    compute_eclipse_fraction,    # Eclipse umbral coverage
+    compute_eclipse_fraction,    # Fraction of the Moon inside the umbra
+    compute_eclipse_overlap,     # Flag exposures taken during any eclipse phase
     load_solar_flux,             # F10.7 solar radio flux
     attach_solar_flux,           # Add SOLFLUX column to metadata
     add_galactic_coordinates,    # Add GALLON, GALLAT columns

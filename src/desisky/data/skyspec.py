@@ -220,7 +220,8 @@ class SkySpecVAC:
 
         Enriched columns (v1.0 only):
         - SKY_MAG_V_SPEC: V-band magnitude from spectra
-        - ECLIPSE_FRAC: Lunar eclipse umbral coverage fraction
+        - ECLIPSE_FRAC: Fraction of the lunar disk inside Earth's umbra,
+          averaged over the exposure
         - SOLFLUX: Daily 10.7 cm solar flux (sfu)
         - GALLON, GALLAT: Galactic coordinates
         - ECLLON, ECLLAT: Ecliptic coordinates

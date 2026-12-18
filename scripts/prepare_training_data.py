@@ -39,6 +39,9 @@ def main():
                         help="Skip removal of known contaminated observations")
     parser.add_argument("--no-enrich", action="store_true",
                         help="Skip metadata enrichment (SOLFLUX, coordinates, etc.)")
+    parser.add_argument("--recompute-eclipse", action="store_true",
+                        help="Recompute ECLIPSE_FRAC even if the metadata "
+                             "already has the column")
     args = parser.parse_args()
 
     out_dir = Path(args.output_dir)
@@ -89,9 +92,11 @@ def main():
             add_ecliptic_coordinates,
         )
         try:
-            if "ECLIPSE_FRAC" not in metadata.columns:
+            had_eclipse = "ECLIPSE_FRAC" in metadata.columns
+            if not had_eclipse or args.recompute_eclipse:
                 metadata["ECLIPSE_FRAC"] = compute_eclipse_fraction(metadata)
-                print("  Added ECLIPSE_FRAC")
+                print("  Recomputed ECLIPSE_FRAC" if had_eclipse
+                      else "  Added ECLIPSE_FRAC")
         except Exception as e:
             print(f"  Warning: ECLIPSE_FRAC enrichment failed: {e}")
 
