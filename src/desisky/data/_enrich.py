@@ -346,6 +346,10 @@ def load_solar_flux(download: bool = True, verify: bool = True) -> "pd.DataFrame
     Notes
     -----
     Solar flux units are in solar flux units (sfu): 10^-22 W·m^-2·Hz^-1
+
+    The table is returned as stored. A few timestamps appear more than once
+    with different values; :func:`attach_solar_flux` reduces each timestamp to
+    one value before matching and leaves this table untouched.
     """
     try:
         import pandas as pd
@@ -384,6 +388,38 @@ def load_solar_flux(download: bool = True, verify: bool = True) -> "pd.DataFrame
     return solar_df
 
 
+def _resolve_duplicate_solar_times(sol: "pd.DataFrame") -> "pd.DataFrame":
+    """Reduce a solar flux table to one value per timestamp.
+
+    ``sol`` has the columns ``_solar_time`` and ``_solar_flux`` and, when the
+    caller named a priority column, ``_priority``. The result has the first
+    two columns, is sorted by time and does not depend on the row order of
+    ``sol``. The rule is described in the Notes of :func:`attach_solar_flux`.
+    """
+    import pandas as pd
+
+    # Identical rows are one measurement recorded more than once
+    sol = sol.drop_duplicates()
+    conflicting = sol.duplicated("_solar_time", keep=False)
+    single = sol.loc[~conflicting, ["_solar_time", "_solar_flux"]]
+    if not conflicting.any():
+        return single.sort_values("_solar_time")
+
+    multiple = sol[conflicting]
+    if "_priority" in multiple.columns:
+        priority = multiple["_priority"].fillna(-np.inf)
+        best = priority.groupby(multiple["_solar_time"]).transform("max")
+        multiple = multiple[priority == best]
+    finite = np.isfinite(multiple["_solar_flux"].to_numpy(dtype=float))
+    resolved = (
+        multiple[finite]
+        .drop_duplicates(["_solar_time", "_solar_flux"])
+        .groupby("_solar_time", as_index=False)["_solar_flux"]
+        .median()
+    )
+    return pd.concat([single, resolved], ignore_index=True).sort_values("_solar_time")
+
+
 def attach_solar_flux(
     metadata: "pd.DataFrame",
     solar_flux_df: "pd.DataFrame | None" = None,
@@ -392,7 +428,8 @@ def attach_solar_flux(
     solar_flux_col: str = "fluxobsflux",
     time_tolerance: str = "12h",
     download: bool = True,
-    verbose: bool = True
+    verbose: bool = True,
+    solar_priority_col: "str | None" = None,
 ) -> "pd.DataFrame":
     """
     Add or update SOLFLUX column in metadata using nearest daily solar flux measurements.
@@ -423,6 +460,11 @@ def attach_solar_flux(
         If True and solar_flux_df is None, download data if not cached
     verbose : bool, default True
         If True, print matching statistics
+    solar_priority_col : str | None, default None
+        Optional numeric column in solar_flux_df ranking how authoritative
+        each measurement is (larger takes precedence). Used only where a
+        timestamp has more than one value; see Notes. The table returned by
+        :func:`load_solar_flux` has no such column.
 
     Returns
     -------
@@ -455,6 +497,17 @@ def attach_solar_flux(
       or not the observations are in chronological order
     - Unmatched exposures will have NaN in SOLFLUX column
     - Solar flux units are in solar flux units (sfu): 10^-22 W·m^-2·Hz^-1
+
+    Duplicate solar timestamps are reduced to one value before matching, so
+    the result does not depend on the row order of ``solar_flux_df``:
+
+    1. Rows with the same timestamp and the same value count once.
+    2. If ``solar_priority_col`` is given, only the rows with the highest
+       priority at that timestamp are kept (a missing priority ranks lowest).
+    3. The value used is the median of the distinct finite values that
+       remain. For two values this is their mean.
+
+    ``solar_flux_df`` itself is never modified.
     """
     try:
         import pandas as pd
@@ -471,7 +524,12 @@ def attach_solar_flux(
     # Make copies to avoid mutating originals. ``meta`` is never sorted or
     # merged, so it keeps the caller's row order, index, columns and dtypes.
     meta = metadata.copy()
-    sol = solar_flux_df[[solar_time_col, solar_flux_col]].dropna().copy()
+    solar_cols = [solar_time_col, solar_flux_col]
+    if solar_priority_col is not None:
+        solar_cols.append(solar_priority_col)
+    sol = solar_flux_df[solar_cols].copy()
+    sol.columns = ["_solar_time", "_solar_flux", "_priority"][:len(solar_cols)]
+    sol = sol.dropna(subset=["_solar_time", "_solar_flux"])
 
     # Convert MJD to datetime (UTC), aligning datetime resolutions for pandas
     # merge_asof compatibility
@@ -480,7 +538,7 @@ def attach_solar_flux(
         origin="1858-11-17",
         unit="D"
     ).astype("datetime64[us]")
-    sol[solar_time_col] = sol[solar_time_col].astype("datetime64[us]")
+    sol["_solar_time"] = sol["_solar_time"].astype("datetime64[us]")
 
     # merge_asof requires both sides sorted by time. The caller's spectra stay
     # in their original order, so the metadata itself must not be reordered:
@@ -489,8 +547,7 @@ def attach_solar_flux(
         "_row": np.arange(len(meta)),
         "_obs_time": obs_time.to_numpy(),
     }).sort_values("_obs_time", kind="stable")
-    sol = sol.sort_values(solar_time_col)
-    sol.columns = ["_solar_time", "_solar_flux"]
+    sol = _resolve_duplicate_solar_times(sol)
 
     # Nearest-time merge
     matched = pd.merge_asof(

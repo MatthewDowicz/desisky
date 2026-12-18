@@ -20,6 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `SkySpecVAC()` and the training CLIs now use all 9,176 DR1 observations by default (previously 8,995). The dark subset grows from 3,234 to 3,364 and the twilight subset from 295 to 298; the moon subset is unchanged at 1,931.
   - `filter_known_contamination`, `exclude_known_bad` and `--no-quality-filter` are unchanged and act on whatever `KNOWN_BAD_PERIODS` lists.
   - References to wildfire contamination were removed from docstrings and CLI help. The `.npz` "quality filter cannot be applied" warning in `desisky-train-vae` and `desisky-train-ldm` is only shown when a period is listed.
+- **`SOLFLUX` depended on the row order of the solar flux table** — the table lists 49 timestamps twice with different values, and `attach_solar_flux` used whichever of the two rows came first after sorting. Reordering the table changed `SOLFLUX` for 17 DR1 exposures.
+  - Each timestamp is now reduced to one value before matching. Rows with the same timestamp and value count once; otherwise the median of the distinct finite values is used, which for two values is their mean. Tables that rank their measurements can pass the new optional `solar_priority_col` argument, and the highest-ranked values then decide.
+  - With the cached table, `SOLFLUX` changes by 0.5 sfu for 17 of the 9,176 DR1 exposures (those matched to 2022-03-26 23:00 UTC) and is unchanged for the rest. The 12 h tolerance, row order and index handling are as before.
+  - The cached solar flux file is not modified, and `load_solar_flux` still returns it as stored.
 - `SkySpecVAC` missing file error pointed to a non-existent `desisky-data fetch skyspec` command. Now gives the correct `desisky-data fetch --version ...`
 
 ## [0.9.0] - 2026-04-24
