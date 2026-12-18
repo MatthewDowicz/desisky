@@ -127,10 +127,9 @@ class SkySpecVAC:
     verify : bool, default True
         If True and a SHA-256 checksum is known, verify integrity after download.
     exclude_known_bad : bool, default True
-        If True, automatically remove observations from known contaminated
-        periods (e.g., June 4-12 2021 Arizona wildfire aerosol event). See
-        ``desisky.data.KNOWN_BAD_PERIODS`` for the full list. Set to False
-        to load all observations including known bad data.
+        If True, remove observations from the periods listed in
+        ``desisky.data.KNOWN_BAD_PERIODS``. The list is currently empty, so
+        all observations are returned either way.
 
     Attributes
     ----------

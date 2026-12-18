@@ -87,8 +87,9 @@ def parse_args():
     parser.add_argument("--viz-every", type=int, default=50)
     # Quality filtering
     parser.add_argument("--no-quality-filter", action="store_true",
-                        help="Disable automatic removal of known contaminated "
-                             "observations (e.g., June 2021 wildfire event)")
+                        help="Disable removal of observations from the periods "
+                             "listed in desisky.data.KNOWN_BAD_PERIODS "
+                             "(currently none)")
     # Other
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--print-every", type=int, default=50)

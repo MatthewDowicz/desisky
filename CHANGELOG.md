@@ -16,6 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `attach_solar_flux` also no longer drops a metadata column named `datetime`, no longer fails when the metadata has a column named like the solar flux column, and no longer leaves the solar time column in the output when `solar_time_col` is not `"datetime"`.
   - `desisky-train-ldm` with a `.csv` or `.fits` `--data-path` now drops rows with non-finite conditioning from the metadata as well as from the flux and conditioning arrays.
   - The DR1 FITS file itself is correctly paired and does not need to be downloaded again. Datasets derived through the affected paths (filtered flux and metadata files, conditioning arrays, and anything trained or plotted from them) may need to be regenerated if their input was not in chronological order.
+- **June 4–12, 2021 quality exclusion removed** — `KNOWN_BAD_PERIODS` is now empty. The exclusion rested on an apparent blue excess on those nights, which was an artefact of the metadata misalignment described above. With spectra and metadata correctly paired the excess is absent, and there is no evidence that these observations are contaminated.
+  - `SkySpecVAC()` and the training CLIs now use all 9,176 DR1 observations by default (previously 8,995). The dark subset grows from 3,234 to 3,364 and the twilight subset from 295 to 298; the moon subset is unchanged at 1,931.
+  - `filter_known_contamination`, `exclude_known_bad` and `--no-quality-filter` are unchanged and act on whatever `KNOWN_BAD_PERIODS` lists.
+  - References to wildfire contamination were removed from docstrings and CLI help. The `.npz` "quality filter cannot be applied" warning in `desisky-train-vae` and `desisky-train-ldm` is only shown when a period is listed.
 - `SkySpecVAC` missing file error pointed to a non-existent `desisky-data fetch skyspec` command. Now gives the correct `desisky-data fetch --version ...`
 
 ## [0.9.0] - 2026-04-24

@@ -2,30 +2,26 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""Known data quality issues and filtering utilities for DESI sky spectra."""
+"""Known bad observation periods and filtering utilities for DESI sky spectra."""
 
 from __future__ import annotations
 
 import numpy as np
 
-# Known contaminated observation periods.
+# Observation periods that are removed by default when data are loaded.
 # Format: (start_night_YYYYMMDD, end_night_YYYYMMDD, description)
-KNOWN_BAD_PERIODS = [
-    (
-        20210604,
-        20210612,
-        "Arizona wildfire aerosol contamination (Telegraph & Mescal fires) — "
-        "anomalous blue excess and spectral shape distortion across all sky categories",
-    ),
-]
+#
+# The list is empty: no period is currently excluded. An entry added here is
+# applied by ``filter_known_contamination`` and by every loader and CLI that
+# uses it, so each entry should state the evidence for the exclusion.
+KNOWN_BAD_PERIODS: list[tuple[int, int, str]] = []
 
 
 def filter_known_contamination(metadata, flux=None, verbose=True):
-    """Filter out observations from known contaminated periods.
+    """Filter out observations from known bad periods.
 
-    Removes spectra taken during time windows with documented environmental
-    contamination (e.g., wildfire smoke) that distorts spectral shapes in ways
-    not captured by standard quality cuts.
+    Removes spectra taken on the nights listed in ``KNOWN_BAD_PERIODS``. The
+    list is currently empty, so nothing is removed unless a period is added.
 
     Parameters
     ----------
