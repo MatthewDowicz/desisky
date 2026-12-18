@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Metadata and spectra misaligned after solar flux enrichment** — `attach_solar_flux` sorted the metadata by observation time for its nearest-time merge and returned it in that order with a new index, while the flux array kept its original order. Every row that was not already in chronological order came back next to another exposure's spectrum.
+  - Affected: `SkySpecVAC.load()` and the `load_dark_time()`, `load_sun_contaminated()` and `load_moon_contaminated()` subsets, `scripts/prepare_training_data.py`, `desisky-train-ldm` with a `.csv` or `.fits` `--data-path`, and any direct call to `attach_solar_flux` on metadata paired with spectra. `attach_solar_flux` has behaved this way since 0.1.0, and `SkySpecVAC` has called it on every load since 0.7.0. Input already in chronological order was not affected.
+  - In the DR1 VAC (v1.0), 1,136 of 9,176 exposures were mislabelled (471 from June 2021 and 665 from February 2022). With the default `exclude_known_bad=True`, 955 of the 8,995 returned rows were mislabelled, and the 181 spectra from 4–12 June 2021 that the filter is meant to remove were kept under other exposures' metadata.
+  - `attach_solar_flux` now returns the rows in the order it was given, with the original index (including non-consecutive and duplicate labels) and every other column unchanged, so metadata, conditioning and spectra stay paired through enrichment and the filters that follow. The matched `SOLFLUX` values, the 12 h default tolerance and NaN for unmatched rows are unchanged.
+  - `attach_solar_flux` also no longer drops a metadata column named `datetime`, no longer fails when the metadata has a column named like the solar flux column, and no longer leaves the solar time column in the output when `solar_time_col` is not `"datetime"`.
+  - `desisky-train-ldm` with a `.csv` or `.fits` `--data-path` now drops rows with non-finite conditioning from the metadata as well as from the flux and conditioning arrays.
+  - The DR1 FITS file itself is correctly paired and does not need to be downloaded again. Datasets derived through the affected paths (filtered flux and metadata files, conditioning arrays, and anything trained or plotted from them) may need to be regenerated if their input was not in chronological order.
 - `SkySpecVAC` missing file error pointed to a non-existent `desisky-data fetch skyspec` command. Now gives the correct `desisky-data fetch --version ...`
 
 ## [0.9.0] - 2026-04-24
