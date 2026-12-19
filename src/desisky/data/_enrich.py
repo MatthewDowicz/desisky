@@ -26,6 +26,13 @@ ECLIPSE_CATALOG_URL = "https://eclipse.gsfc.nasa.gov/5MCLE/5MKLEcatalog.txt"
 ECLIPSE_CATALOG_FILENAME = "5MKLEcatalog.txt"
 ECLIPSE_CATALOG_SUBDIR = "eclipse"
 
+# Lunar radius in Earth equatorial radii (the IAU value used by the catalogue)
+_MOON_RADIUS_EARTH_RADII = 0.2725076
+# Trapezoid intervals used to average the umbral fraction over an exposure
+_EXPOSURE_AVERAGE_STEPS = 512
+_MIN_PER_DAY = 1440.0
+_SEC_PER_DAY = 86400.0
+
 
 def compute_vband_magnitudes(flux: np.ndarray, wavelength: np.ndarray) -> np.ndarray:
     """
@@ -90,7 +97,14 @@ def load_eclipse_catalog(
     Returns
     -------
     eclipse_df : pd.DataFrame
-        DataFrame containing eclipse data with contact times (P1-P4, U1-U4)
+        One row per eclipse, with the catalogue columns and:
+
+        - ``MJD``: greatest eclipse as a UTC MJD, the time scale of DESI
+          exposure MJDs
+        - ``MJD_TT``: greatest eclipse in Terrestrial Time, as tabulated
+        - ``P1``, ``U1``, ``U2``, ``U3``, ``U4``, ``P4``: contact times as
+          UTC MJDs, placed symmetrically about greatest eclipse using the
+          catalogue durations. Contacts an eclipse does not have are NaN.
 
     Raises
     ------
@@ -100,8 +114,11 @@ def load_eclipse_catalog(
         If the catalog file cannot be found and download=False.
     """
     try:
+        import warnings
+
         import pandas as pd
         from astropy.time import Time
+        from erfa import ErfaWarning
     except ImportError as e:
         raise ImportError(
             "pandas and astropy are required for eclipse calculations. "
@@ -128,7 +145,7 @@ def load_eclipse_catalog(
     # Column specifications
     colspecs = [
         (0, 5), (6, 19), (21, 29), (37, 43), (44, 48), (51, 54), (55, 57),
-        (59, 66), (68, 74), (75, 82), (84, 89), (91, 96), (99, 103), (106, 109), (111, 115)
+        (59, 66), (68, 74), (75, 82), (84, 89), (91, 96), (98, 103), (106, 109), (111, 115)
     ]
     column_names = [
         'Cat_Num', 'Calendar_Date', 'TD_of_Greatest_Eclipse', 'Luna_Num', 'Saros_Num',
@@ -144,11 +161,19 @@ def load_eclipse_catalog(
     numeric_cols = ["Gamma", "Mag_Pen", "Mag_Um", "Dur_Pen", "Dur_Par", "Dur_Total"]
     df[numeric_cols] = df[numeric_cols].apply(pd.to_numeric, errors="coerce")
 
-    # Parse dates into MJD
-    df['MJD'] = df.apply(lambda row: Time.strptime(
-        f"{row['Calendar_Date'].strip()} {row['TD_of_Greatest_Eclipse'].strip()}",
-        "%Y %b %d %H:%M:%S", scale="tt"
-    ).mjd, axis=1)
+    # Greatest eclipse is tabulated in Terrestrial Time. Exposure MJDs are
+    # UTC, so the catalogue times are converted before anything is compared.
+    stamps = (
+        df["Calendar_Date"].str.strip() + " "
+        + df["TD_of_Greatest_Eclipse"].str.strip()
+    ).tolist()
+    greatest = Time.strptime(stamps, "%Y %b %d %H:%M:%S", scale="tt")
+    df["MJD_TT"] = greatest.mjd
+    with warnings.catch_warnings():
+        # Leap seconds are not known for future eclipses; astropy keeps the
+        # current TT - UTC offset for them and warns.
+        warnings.simplefilter("ignore", category=ErfaWarning)
+        df["MJD"] = greatest.utc.mjd
 
     # Add NIGHT column (YYYYMMDD)
     df["NIGHT"] = pd.to_datetime(df["Calendar_Date"], format="%Y %b %d",
@@ -164,12 +189,10 @@ def _compute_contact_times(df: "pd.DataFrame") -> "pd.DataFrame":
     """Compute eclipse contact times (P1-P4, U1-U4) from durations."""
     import pandas as pd
 
-    MIN_PER_DAY = 1440.0  # 60 * 24
-
     # Convert durations to half-widths in days
-    half_pen = df["Dur_Pen"] / (2.0 * MIN_PER_DAY)
-    half_par = df["Dur_Par"] / (2.0 * MIN_PER_DAY)
-    half_tot = df["Dur_Total"] / (2.0 * MIN_PER_DAY)
+    half_pen = df["Dur_Pen"] / (2.0 * _MIN_PER_DAY)
+    half_par = df["Dur_Par"] / (2.0 * _MIN_PER_DAY)
+    half_tot = df["Dur_Total"] / (2.0 * _MIN_PER_DAY)
 
     # Penumbral times (always present)
     p1 = df["MJD"] - half_pen
@@ -184,121 +207,243 @@ def _compute_contact_times(df: "pd.DataFrame") -> "pd.DataFrame":
     return pd.DataFrame({"P1": p1, "U1": u1, "U2": u2, "U3": u3, "U4": u4, "P4": p4})
 
 
+def _exposure_days(metadata: "pd.DataFrame", exptime_col: str | None) -> np.ndarray:
+    """Exposure lengths in days, 0 where no usable exposure time is given."""
+    import pandas as pd
+
+    if exptime_col is None or exptime_col not in metadata.columns:
+        return np.zeros(len(metadata))
+    seconds = pd.to_numeric(metadata[exptime_col], errors="coerce").to_numpy(dtype=float)
+    seconds = np.where(np.isfinite(seconds) & (seconds > 0), seconds, 0.0)
+    return seconds / _SEC_PER_DAY
+
+
+def _umbral_geometry(ecl_row: "pd.Series") -> tuple[float, float, float, float] | None:
+    """Shadow geometry of one eclipse, in units of the lunar radius.
+
+    Returns ``(t0, d0, r_umbra, speed)``: the UTC MJD of greatest eclipse,
+    the distance of the Moon's centre from the shadow axis at that time, the
+    radius of the umbra, and the Moon's speed across the shadow in lunar
+    radii per day. Returns None if the Moon does not enter the umbra.
+    """
+    gamma = float(ecl_row["Gamma"])
+    magnitude = float(ecl_row["Mag_Um"])
+    partial_minutes = float(ecl_row["Dur_Par"])
+    if not (np.isfinite(gamma) and magnitude > 0 and partial_minutes > 0):
+        return None
+
+    d0 = abs(gamma) / _MOON_RADIUS_EARTH_RADII
+    # Magnitude is the immersed fraction of the diameter: (R + 1 - d0) / 2
+    r_umbra = d0 + 2.0 * magnitude - 1.0
+    # First and last umbral contact are at separation R + 1, half the
+    # partial duration either side of greatest eclipse
+    half_chord = np.sqrt((r_umbra + 1.0) ** 2 - d0 ** 2)
+    speed = half_chord / (partial_minutes / 2.0 / _MIN_PER_DAY)
+    return float(ecl_row["MJD"]), d0, r_umbra, speed
+
+
+def _disk_overlap_fraction(distance: np.ndarray, r_umbra: float) -> np.ndarray:
+    """Fraction of a unit disk that lies inside a disk of radius ``r_umbra``.
+
+    ``distance`` is the separation of the two centres in the same units.
+    """
+    d = np.asarray(distance, dtype=float)
+    fraction = np.zeros(d.shape)
+
+    # One disk entirely inside the other
+    fraction[d <= abs(r_umbra - 1.0)] = min(1.0, r_umbra ** 2)
+
+    # Partial overlap: area of the lens between two intersecting circles
+    lens = (d > abs(r_umbra - 1.0)) & (d < r_umbra + 1.0)
+    x = d[lens]
+    angle_moon = np.arccos(np.clip((x ** 2 + 1.0 - r_umbra ** 2) / (2.0 * x), -1.0, 1.0))
+    angle_umbra = np.arccos(
+        np.clip((x ** 2 + r_umbra ** 2 - 1.0) / (2.0 * x * r_umbra), -1.0, 1.0)
+    )
+    kite = 0.5 * np.sqrt(np.clip(
+        (-x + 1.0 + r_umbra) * (x + 1.0 - r_umbra)
+        * (x - 1.0 + r_umbra) * (x + 1.0 + r_umbra),
+        0.0, None,
+    ))
+    fraction[lens] = (angle_moon + r_umbra ** 2 * angle_umbra - kite) / np.pi
+    return fraction
+
+
 def compute_eclipse_fraction(
     metadata: "pd.DataFrame",
     eclipse_df: "pd.DataFrame" | None = None,
     catalog_path: str | Path | None = None,
     download: bool = True,
+    mjd_col: str = "MJD",
+    exptime_col: str | None = "EXPTIME",
 ) -> np.ndarray:
     """
-    Compute ECLIPSE_FRAC (umbral eclipse coverage) for observations.
+    Compute ECLIPSE_FRAC: the fraction of the lunar disk inside Earth's umbra.
 
-    Only assigns non-zero coverage when:
-    1. An eclipse is occurring (obs MJD within penumbral window)
-    2. Kitt Peak is in nighttime (Sun < -18 deg)
-    3. Moon is above horizon (Moon alt > 5 deg)
+    The value is the area of the Moon's disk covered by the umbra divided by
+    the area of the disk, averaged over the time the shutter was open. It
+    rises through ingress, peaks at greatest eclipse (1 during totality) and
+    falls again through recovery. Outside the umbral phase it is 0.
+
+    This is a geometric quantity. It is 0 throughout the penumbral phases and
+    says nothing about how bright the eclipsed Moon is. To flag every
+    exposure taken during an eclipse, penumbral phases included, use
+    :func:`compute_eclipse_overlap`.
 
     Parameters
     ----------
     metadata : pd.DataFrame
-        Observation metadata with MJD column
+        Observation metadata. ``mjd_col`` is the UTC MJD at shutter opening.
     eclipse_df : pd.DataFrame | None
-        Pre-loaded eclipse catalog. If None, loads from catalog_path.
+        Pre-loaded eclipse catalog. If None, loads from catalog_path. Needs
+        the columns ``MJD`` (greatest eclipse, UTC), ``Gamma``, ``Mag_Um``
+        and ``Dur_Par`` as returned by :func:`load_eclipse_catalog`.
     catalog_path : str | Path | None
         Path to eclipse catalog. If None, uses default location.
     download : bool, default True
         If True, download eclipse catalog if not found locally.
+    mjd_col : str, default "MJD"
+        Column holding the UTC MJD at shutter opening.
+    exptime_col : str | None, default "EXPTIME"
+        Column holding the exposure time in seconds. Rows are averaged over
+        ``[MJD, MJD + EXPTIME]``. If the column is absent, or None is passed,
+        or a row's value is missing or not positive, the value at ``MJD``
+        is returned for that row instead.
 
     Returns
     -------
     eclipse_frac : np.ndarray
         Array of eclipse fractions (0 to 1) for each observation
+
+    Notes
+    -----
+    The function always computes from the catalogue. To refresh a stored
+    column, assign the result:
+    ``metadata["ECLIPSE_FRAC"] = compute_eclipse_fraction(metadata)``.
+
+    **Geometry.** The Moon and the umbra are treated as circular disks, and
+    the Moon as crossing the shadow in a straight line at constant speed.
+    Working in units of the lunar radius, three catalogue values fix this:
+
+    - ``Gamma`` is the least distance between the Moon's centre and the
+      shadow axis in Earth equatorial radii, so ``d0 = |Gamma| / 0.2725076``.
+    - The umbral magnitude ``m`` is the immersed fraction of the Moon's
+      diameter at greatest eclipse, so the umbral radius is
+      ``R = d0 + 2 m - 1``.
+    - First and last umbral contact occur at separation ``R + 1``, half the
+      partial-phase duration ``T`` either side of greatest eclipse, so the
+      speed is ``v = sqrt((R + 1)**2 - d0**2) / (T / 2)``.
+
+    At time ``t`` the separation is ``d = sqrt(d0**2 + (v (t - t0))**2)``
+    with ``t0`` the time of greatest eclipse. The fraction is 0 for
+    ``d >= R + 1``, 1 for ``d <= R - 1``, and otherwise the area of
+    intersection of the two disks divided by ``pi``. The exposure average is
+    a trapezoid sum over 512 intervals.
+
+    **Times.** The catalogue tabulates greatest eclipse in Terrestrial Time.
+    :func:`load_eclipse_catalog` converts it to UTC, the scale of exposure
+    MJDs (TT - UTC was 69.184 s in 2021 and 2022).
+
+    **Approximations.** The umbra is taken as circular with the radius the
+    catalogue magnitude implies, the Moon's path as straight and uniform,
+    and both radii as constant during the eclipse. Catalogue durations are
+    rounded to 0.1 min. Other published predictions use a slightly
+    different shadow size, which moves the umbral contacts by up to about
+    20 s and changes the fraction by up to about 0.01.
     """
     if eclipse_df is None:
         eclipse_df = load_eclipse_catalog(catalog_path=catalog_path, download=download)
 
-    eclipse_frac = np.zeros(len(metadata))
+    start = np.asarray(metadata[mjd_col], dtype=float)
+    length = _exposure_days(metadata, exptime_col)
+    steps = np.linspace(0.0, 1.0, _EXPOSURE_AVERAGE_STEPS + 1)
+    eclipse_frac = np.zeros(len(start))
 
     for _, ecl_row in eclipse_df.iterrows():
-        # Find observations during this eclipse's penumbral window
-        sel = (metadata["MJD"] >= ecl_row["P1"]) & (metadata["MJD"] <= ecl_row["P4"])
+        geometry = _umbral_geometry(ecl_row)
+        if geometry is None:
+            continue
+        t0, d0, r_umbra, speed = geometry
+
+        # Exposures whose open interval reaches into the umbral phase. A row
+        # with no exposure time has length 0 and is evaluated at ``start``.
+        half_umbral = np.sqrt((r_umbra + 1.0) ** 2 - d0 ** 2) / speed
+        sel = (start + length > t0 - half_umbral) & (start < t0 + half_umbral)
         if not sel.any():
             continue
 
-        # Compute coverage for each observation
-        new_cov = metadata.loc[sel].apply(
-            lambda obs: _compute_umbral_coverage(ecl_row, obs["MJD"]), axis=1
-        ).values
-
-        eclipse_frac[sel] = np.maximum(eclipse_frac[sel], new_cov)
+        times = start[sel, None] + length[sel, None] * steps
+        covered = _disk_overlap_fraction(np.hypot(d0, speed * (times - t0)), r_umbra)
+        mean = (
+            0.5 * (covered[:, 0] + covered[:, -1]) + covered[:, 1:-1].sum(axis=1)
+        ) / _EXPOSURE_AVERAGE_STEPS
+        eclipse_frac[sel] = np.maximum(eclipse_frac[sel], mean)
 
     return eclipse_frac
 
 
-def _compute_umbral_coverage(ecl_row: "pd.Series", obs_mjd: float) -> float:
-    """Compute umbral coverage fraction for a single observation."""
-    import pandas as pd
+def compute_eclipse_overlap(
+    metadata: "pd.DataFrame",
+    eclipse_df: "pd.DataFrame" | None = None,
+    catalog_path: str | Path | None = None,
+    download: bool = True,
+    mjd_col: str = "MJD",
+    exptime_col: str | None = "EXPTIME",
+) -> np.ndarray:
+    """
+    Flag exposures taken during a lunar eclipse, penumbral phases included.
 
-    # Check observability conditions at Kitt Peak
-    if not _check_observability(obs_mjd):
-        return 0.0
+    An exposure is flagged if the time its shutter was open overlaps the
+    interval from first to last penumbral contact (P1 to P4) of any eclipse
+    in the catalog. This is a statement about timing only. An exposure can be
+    flagged while :func:`compute_eclipse_fraction` returns 0 for it, because
+    the Moon is in the penumbra but not the umbra.
 
-    # Get eclipse parameters
-    ecl_type = str(ecl_row["Ecl_Type"])
-    mag_um = ecl_row["Mag_Um"]
+    Parameters
+    ----------
+    metadata : pd.DataFrame
+        Observation metadata. ``mjd_col`` is the UTC MJD at shutter opening.
+    eclipse_df : pd.DataFrame | None
+        Pre-loaded eclipse catalog. If None, loads from catalog_path. Needs
+        the columns ``P1`` and ``P4`` (UTC MJD) as returned by
+        :func:`load_eclipse_catalog`.
+    catalog_path : str | Path | None
+        Path to eclipse catalog. If None, uses default location.
+    download : bool, default True
+        If True, download eclipse catalog if not found locally.
+    mjd_col : str, default "MJD"
+        Column holding the UTC MJD at shutter opening.
+    exptime_col : str | None, default "EXPTIME"
+        Column holding the exposure time in seconds. A row with a usable
+        value is flagged if ``[MJD, MJD + EXPTIME]`` shares more than an
+        instant with ``[P1, P4]``. Otherwise it is flagged if ``MJD`` lies
+        in ``[P1, P4]``.
 
-    # Convert diameter fraction to area fraction
-    x = np.clip(mag_um, 0, 1)
-    alpha = 1.0 - 2.0 * x
-    area_um = (np.arccos(alpha) - alpha * np.sqrt(1 - alpha**2)) / np.pi
+    Returns
+    -------
+    overlap : np.ndarray
+        Boolean array, True where the exposure overlaps an eclipse
+    """
+    if eclipse_df is None:
+        eclipse_df = load_eclipse_catalog(catalog_path=catalog_path, download=download)
 
-    # No coverage for penumbral-only eclipses
-    if ecl_type.startswith("N") or area_um <= 0:
-        return 0.0
+    start = np.asarray(metadata[mjd_col], dtype=float)
+    length = _exposure_days(metadata, exptime_col)
+    end = start + length
+    timed = length > 0
+    overlap = np.zeros(len(start), dtype=bool)
 
-    # Linear ramp helper
-    def ramp(t, t1, t2, y1, y2):
-        return y1 if t <= t1 else y2 if t >= t2 else y1 + (t - t1) / (t2 - t1) * (y2 - y1)
+    for _, ecl_row in eclipse_df.iterrows():
+        p1, p4 = float(ecl_row["P1"]), float(ecl_row["P4"])
+        if not (np.isfinite(p1) and np.isfinite(p4)):
+            continue
+        overlap |= np.where(
+            timed,
+            (end > p1) & (start < p4),
+            (start >= p1) & (start <= p4),
+        )
 
-    u1, u2, u3, u4 = ecl_row["U1"], ecl_row["U2"], ecl_row["U3"], ecl_row["U4"]
-
-    # Partial eclipse (no U2/U3)
-    if pd.isna(u2) or pd.isna(u3):
-        return 0.0 if (obs_mjd < u1 or obs_mjd > u4) else ramp(obs_mjd, u1, u4, 0.0, area_um)
-
-    # Total eclipse (U1 -> U2 -> U3 -> U4)
-    if obs_mjd < u1:
-        return 0.0
-    elif obs_mjd < u2:
-        return ramp(obs_mjd, u1, u2, 0.0, area_um)
-    elif obs_mjd < u3:
-        return area_um
-    elif obs_mjd < u4:
-        return ramp(obs_mjd, u3, u4, area_um, 0.0)
-    else:
-        return 0.0
-
-
-def _check_observability(obs_mjd: float) -> bool:
-    """Check if eclipse is observable from Kitt Peak (nighttime + Moon above horizon)."""
-    try:
-        from astropy.coordinates import AltAz, EarthLocation, get_body
-        from astropy.time import Time
-    except ImportError:
-        return True  # Assume observable if astropy not available
-
-    KITT_PEAK = EarthLocation.of_site('Kitt Peak')
-    t = Time(obs_mjd, format='mjd', scale='utc')
-    altaz_frame = AltAz(obstime=t, location=KITT_PEAK)
-
-    # Check Sun < -18 deg (astronomical twilight)
-    sun_alt = get_body(body='sun', time=t).transform_to(altaz_frame).alt.deg
-    if sun_alt >= -18.0:
-        return False
-
-    # Check Moon > 5 deg above horizon
-    moon_alt = get_body('moon', t, location=KITT_PEAK).transform_to(altaz_frame).alt.deg
-    return moon_alt > 5.0
+    return overlap
 
 
 # -------------------------
@@ -346,6 +491,10 @@ def load_solar_flux(download: bool = True, verify: bool = True) -> "pd.DataFrame
     Notes
     -----
     Solar flux units are in solar flux units (sfu): 10^-22 W·m^-2·Hz^-1
+
+    The table is returned as stored. A few timestamps appear more than once
+    with different values; :func:`attach_solar_flux` reduces each timestamp to
+    one value before matching and leaves this table untouched.
     """
     try:
         import pandas as pd
@@ -384,6 +533,38 @@ def load_solar_flux(download: bool = True, verify: bool = True) -> "pd.DataFrame
     return solar_df
 
 
+def _resolve_duplicate_solar_times(sol: "pd.DataFrame") -> "pd.DataFrame":
+    """Reduce a solar flux table to one value per timestamp.
+
+    ``sol`` has the columns ``_solar_time`` and ``_solar_flux`` and, when the
+    caller named a priority column, ``_priority``. The result has the first
+    two columns, is sorted by time and does not depend on the row order of
+    ``sol``. The rule is described in the Notes of :func:`attach_solar_flux`.
+    """
+    import pandas as pd
+
+    # Identical rows are one measurement recorded more than once
+    sol = sol.drop_duplicates()
+    conflicting = sol.duplicated("_solar_time", keep=False)
+    single = sol.loc[~conflicting, ["_solar_time", "_solar_flux"]]
+    if not conflicting.any():
+        return single.sort_values("_solar_time")
+
+    multiple = sol[conflicting]
+    if "_priority" in multiple.columns:
+        priority = multiple["_priority"].fillna(-np.inf)
+        best = priority.groupby(multiple["_solar_time"]).transform("max")
+        multiple = multiple[priority == best]
+    finite = np.isfinite(multiple["_solar_flux"].to_numpy(dtype=float))
+    resolved = (
+        multiple[finite]
+        .drop_duplicates(["_solar_time", "_solar_flux"])
+        .groupby("_solar_time", as_index=False)["_solar_flux"]
+        .median()
+    )
+    return pd.concat([single, resolved], ignore_index=True).sort_values("_solar_time")
+
+
 def attach_solar_flux(
     metadata: "pd.DataFrame",
     solar_flux_df: "pd.DataFrame | None" = None,
@@ -392,7 +573,8 @@ def attach_solar_flux(
     solar_flux_col: str = "fluxobsflux",
     time_tolerance: str = "12h",
     download: bool = True,
-    verbose: bool = True
+    verbose: bool = True,
+    solar_priority_col: "str | None" = None,
 ) -> "pd.DataFrame":
     """
     Add or update SOLFLUX column in metadata using nearest daily solar flux measurements.
@@ -423,6 +605,11 @@ def attach_solar_flux(
         If True and solar_flux_df is None, download data if not cached
     verbose : bool, default True
         If True, print matching statistics
+    solar_priority_col : str | None, default None
+        Optional numeric column in solar_flux_df ranking how authoritative
+        each measurement is (larger takes precedence). Used only where a
+        timestamp has more than one value; see Notes. The table returned by
+        :func:`load_solar_flux` has no such column.
 
     Returns
     -------
@@ -455,6 +642,17 @@ def attach_solar_flux(
       or not the observations are in chronological order
     - Unmatched exposures will have NaN in SOLFLUX column
     - Solar flux units are in solar flux units (sfu): 10^-22 W·m^-2·Hz^-1
+
+    Duplicate solar timestamps are reduced to one value before matching, so
+    the result does not depend on the row order of ``solar_flux_df``:
+
+    1. Rows with the same timestamp and the same value count once.
+    2. If ``solar_priority_col`` is given, only the rows with the highest
+       priority at that timestamp are kept (a missing priority ranks lowest).
+    3. The value used is the median of the distinct finite values that
+       remain. For two values this is their mean.
+
+    ``solar_flux_df`` itself is never modified.
     """
     try:
         import pandas as pd
@@ -471,7 +669,12 @@ def attach_solar_flux(
     # Make copies to avoid mutating originals. ``meta`` is never sorted or
     # merged, so it keeps the caller's row order, index, columns and dtypes.
     meta = metadata.copy()
-    sol = solar_flux_df[[solar_time_col, solar_flux_col]].dropna().copy()
+    solar_cols = [solar_time_col, solar_flux_col]
+    if solar_priority_col is not None:
+        solar_cols.append(solar_priority_col)
+    sol = solar_flux_df[solar_cols].copy()
+    sol.columns = ["_solar_time", "_solar_flux", "_priority"][:len(solar_cols)]
+    sol = sol.dropna(subset=["_solar_time", "_solar_flux"])
 
     # Convert MJD to datetime (UTC), aligning datetime resolutions for pandas
     # merge_asof compatibility
@@ -480,7 +683,7 @@ def attach_solar_flux(
         origin="1858-11-17",
         unit="D"
     ).astype("datetime64[us]")
-    sol[solar_time_col] = sol[solar_time_col].astype("datetime64[us]")
+    sol["_solar_time"] = sol["_solar_time"].astype("datetime64[us]")
 
     # merge_asof requires both sides sorted by time. The caller's spectra stay
     # in their original order, so the metadata itself must not be reordered:
@@ -489,8 +692,7 @@ def attach_solar_flux(
         "_row": np.arange(len(meta)),
         "_obs_time": obs_time.to_numpy(),
     }).sort_values("_obs_time", kind="stable")
-    sol = sol.sort_values(solar_time_col)
-    sol.columns = ["_solar_time", "_solar_flux"]
+    sol = _resolve_duplicate_solar_times(sol)
 
     # Nearest-time merge
     matched = pd.merge_asof(

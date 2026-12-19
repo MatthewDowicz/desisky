@@ -29,6 +29,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `attach_solar_flux` also no longer drops a metadata column named `datetime`, no longer fails when the metadata has a column named like the solar flux column, and no longer leaves the solar time column in the output when `solar_time_col` is not `"datetime"`.
   - `desisky-train-ldm` with a `.csv` or `.fits` `--data-path` now drops rows with non-finite conditioning from the metadata as well as from the flux and conditioning arrays.
   - The DR1 FITS file itself is correctly paired and does not need to be downloaded again. Datasets derived through the affected paths (filtered flux and metadata files, conditioning arrays, and anything trained or plotted from them) may need to be regenerated if their input was not in chronological order.
+- **June 4–12, 2021 quality exclusion removed** — `KNOWN_BAD_PERIODS` is now empty. The exclusion rested on an apparent blue excess on those nights, which was an artefact of the metadata misalignment described above. With spectra and metadata correctly paired the excess is absent, and there is no evidence that these observations are contaminated.
+  - `SkySpecVAC()` and the training CLIs now use all 9,176 DR1 observations by default (previously 8,995). The dark subset grows from 3,234 to 3,364 and the twilight subset from 295 to 298; the moon subset is unchanged at 1,931.
+  - `filter_known_contamination`, `exclude_known_bad` and `--no-quality-filter` are unchanged and act on whatever `KNOWN_BAD_PERIODS` lists.
+  - References to wildfire contamination were removed from docstrings and CLI help. The `.npz` "quality filter cannot be applied" warning in `desisky-train-vae` and `desisky-train-ldm` is only shown when a period is listed.
+- **`SOLFLUX` depended on the row order of the solar flux table** — the table lists 49 timestamps twice with different values, and `attach_solar_flux` used whichever of the two rows came first after sorting. Reordering the table changed `SOLFLUX` for 17 DR1 exposures.
+  - Each timestamp is now reduced to one value before matching. Rows with the same timestamp and value count once; otherwise the median of the distinct finite values is used, which for two values is their mean. Tables that rank their measurements can pass the new optional `solar_priority_col` argument, and the highest-ranked values then decide.
+  - With the cached table, `SOLFLUX` changes by 0.5 sfu for 17 of the 9,176 DR1 exposures (those matched to 2022-03-26 23:00 UTC) and is unchanged for the rest. The 12 h tolerance, row order and index handling are as before.
+  - The cached solar flux file is not modified, and `load_solar_flux` still returns it as stored.
+- **Lunar eclipse fraction (`ECLIPSE_FRAC`) corrected** — `compute_eclipse_fraction` now returns the fraction of the lunar disk inside Earth's umbra, averaged over the exposure. Three errors are fixed:
+  - In a partial eclipse the value kept rising from first to last umbral contact instead of falling after greatest eclipse.
+  - Catalogue times are in Terrestrial Time but were compared with UTC exposure times, which placed every contact 69 s late.
+  - Only the instant of shutter opening was evaluated. The value is now averaged over `[MJD, MJD + EXPTIME]`. Metadata without `EXPTIME` still gets the value at `MJD`.
+
+  The fraction is computed from the geometry the catalogue implies (two circular disks, with the Moon crossing the shadow in a straight line at constant speed) instead of linear ramps scaled by the maximum coverage. It no longer depends on the altitude of the Sun or Moon at Kitt Peak.
+  - In DR1, 27 exposures were taken during the eclipses of 2021-11-19 and 2022-05-16, and `ECLIPSE_FRAC` changes for 15 of them. For example, an exposure late in the recovery of the partial eclipse goes from 0.94 to 0.01. No other exposure changes.
+  - `load_eclipse_catalog` now gives `MJD` and the contact times in UTC, adds `MJD_TT`, and no longer truncates total-phase durations of 100 minutes or more.
+  - New `compute_eclipse_overlap` flags exposures taken between first and last penumbral contact. It records timing only: all 27 DR1 exposures are flagged, and 17 of them have a non-zero umbral fraction.
+  - `scripts/prepare_training_data.py --recompute-eclipse` replaces an existing `ECLIPSE_FRAC` column. Stored `ECLIPSE_FRAC` values predate this correction, and so do the broadband models trained on them.
 - `SkySpecVAC` missing file error pointed to a non-existent `desisky-data fetch skyspec` command. Now gives the correct `desisky-data fetch --version ...`
 
 ## [0.9.0] - 2026-04-24

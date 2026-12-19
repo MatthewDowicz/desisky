@@ -239,8 +239,9 @@ def parse_args():
     parser.add_argument("--viz-every", type=int, default=20)
     # Quality filtering
     parser.add_argument("--no-quality-filter", action="store_true",
-                        help="Disable automatic removal of known contaminated "
-                             "observations (e.g., June 2021 wildfire event)")
+                        help="Disable removal of observations from the periods "
+                             "listed in desisky.data.KNOWN_BAD_PERIODS "
+                             "(currently none)")
     # Other
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--print-every", type=int, default=5)
@@ -295,7 +296,8 @@ def main():
             conditioning = data["conditioning"]
             wavelength = data["wavelength"]
             print(f"  Loaded pre-processed data: {flux.shape[0]:,} spectra")
-            if not args.no_quality_filter:
+            from desisky.data import KNOWN_BAD_PERIODS
+            if not args.no_quality_filter and KNOWN_BAD_PERIODS:
                 import warnings
                 warnings.warn(
                     "Quality filter cannot be applied to .npz data (no metadata). "

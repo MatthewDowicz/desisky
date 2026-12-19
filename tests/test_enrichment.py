@@ -478,9 +478,9 @@ class TestSkySpecVACEnrichment:
         wave, flux, meta = vac.load()
 
         assert wave.shape == (7781,)
-        # 9176 total minus known contaminated observations (e.g., June 2021 fires)
+        # No period is excluded by default, so every observation is returned
         assert flux.shape[0] == len(meta)
-        assert len(meta) < 9176
+        assert len(meta) == 9176
 
         # All 5 enrichments should be present
         assert 'SKY_MAG_V_SPEC' in meta.columns
@@ -664,30 +664,95 @@ class TestSkySpecVACEnrichment:
         assert len(wave_dark) == 7781, "Wavelength array should have 7781 points"
 
 
-class TestQualityFilter:
-    """Tests for the known contamination quality filter."""
+# A period that exists only in these tests. The package's own list is empty.
+SYNTHETIC_BAD_PERIOD = (20220110, 20220115, "synthetic period for tests")
 
-    def test_filter_removes_bad_nights(self):
-        """Test that filter_known_contamination removes the expected nights."""
-        import pandas as pd
+
+@pytest.fixture
+def synthetic_bad_period(monkeypatch):
+    """Make the quality filter exclude ``SYNTHETIC_BAD_PERIOD``."""
+    monkeypatch.setattr(
+        "desisky.data._quality.KNOWN_BAD_PERIODS", [SYNTHETIC_BAD_PERIOD]
+    )
+    return SYNTHETIC_BAD_PERIOD
+
+
+class TestQualityFilter:
+    """Tests for the known bad period quality filter."""
+
+    def test_no_period_is_excluded_by_default(self):
+        """The package ships with an empty exclusion list."""
+        from desisky.data import KNOWN_BAD_PERIODS
+
+        assert list(KNOWN_BAD_PERIODS) == []
+
+    def test_filter_is_a_no_op_without_periods(self):
+        """With no period listed, metadata and flux are returned untouched."""
         from desisky.data import filter_known_contamination
 
         meta = pd.DataFrame({
-            "NIGHT": [20210601, 20210605, 20210610, 20210615, 20220101],
+            "NIGHT": [20210601, 20210605, 20210610, 20210615, 20220112],
         })
-        flux = np.ones((5, 10))
+        flux = np.arange(50.0).reshape(5, 10)
 
         meta_out, flux_out, n_removed = filter_known_contamination(
             meta, flux, verbose=False,
         )
-        assert n_removed == 2  # June 5 and June 10
-        assert len(meta_out) == 3
-        assert flux_out.shape[0] == 3
-        assert set(meta_out["NIGHT"]) == {20210601, 20210615, 20220101}
+        assert n_removed == 0
+        pd.testing.assert_frame_equal(meta_out, meta)
+        np.testing.assert_array_equal(flux_out, flux)
 
-    def test_filter_no_bad_nights(self):
+    def test_filter_removes_bad_nights(self, synthetic_bad_period):
+        """Nights inside a listed period are removed, bounds included."""
+        from desisky.data import filter_known_contamination
+
+        meta = pd.DataFrame({
+            "NIGHT": [20220109, 20220110, 20220112, 20220115, 20220116],
+        })
+        flux = np.arange(50.0).reshape(5, 10)
+
+        meta_out, flux_out, n_removed = filter_known_contamination(
+            meta, flux, verbose=False,
+        )
+        assert n_removed == 3
+        assert meta_out["NIGHT"].tolist() == [20220109, 20220116]
+        assert meta_out.index.tolist() == [0, 1]
+        # The flux rows kept are the rows of the nights kept.
+        np.testing.assert_array_equal(flux_out, flux[[0, 4]])
+
+    def test_filter_applies_every_listed_period(self, monkeypatch):
+        """Several periods are applied together."""
+        from desisky.data import filter_known_contamination
+
+        monkeypatch.setattr("desisky.data._quality.KNOWN_BAD_PERIODS", [
+            (20220110, 20220115, "first synthetic period"),
+            (20220301, 20220301, "single synthetic night"),
+        ])
+        meta = pd.DataFrame({
+            "NIGHT": [20220112, 20220201, 20220301, 20220302],
+        })
+
+        meta_out, flux_out, n_removed = filter_known_contamination(
+            meta, verbose=False,
+        )
+        assert n_removed == 2
+        assert meta_out["NIGHT"].tolist() == [20220201, 20220302]
+        assert flux_out is None
+
+    def test_filter_reports_what_it_removed(self, synthetic_bad_period, capsys):
+        """verbose=True names the period and the number of spectra removed."""
+        from desisky.data import filter_known_contamination
+
+        meta = pd.DataFrame({"NIGHT": [20220111, 20220112, 20220201]})
+        filter_known_contamination(meta, verbose=True)
+
+        printed = capsys.readouterr().out
+        assert "removed 2 spectra" in printed
+        assert "20220110-20220115" in printed
+        assert "synthetic period for tests" in printed
+
+    def test_filter_no_bad_nights(self, synthetic_bad_period):
         """Test that filter passes through data with no bad nights."""
-        import pandas as pd
         from desisky.data import filter_known_contamination
 
         meta = pd.DataFrame({"NIGHT": [20220101, 20220201, 20220301]})
@@ -698,22 +763,20 @@ class TestQualityFilter:
         assert len(meta_out) == 3
         assert flux_out is None
 
-    def test_filter_works_with_mjd(self):
+    def test_filter_works_with_mjd(self, synthetic_bad_period):
         """Test that filter can compute NIGHT from MJD column."""
-        import pandas as pd
         from desisky.data import filter_known_contamination
 
-        # MJD for June 6, 2021 is approximately 59371
-        meta = pd.DataFrame({"MJD": [59371.5, 59400.5]})
+        # MJD 59591.5 is 2022-01-12 12:00 UTC; MJD 59620.5 is 2022-02-10
+        meta = pd.DataFrame({"MJD": [59591.5, 59620.5]})
         meta_out, _, n_removed = filter_known_contamination(
             meta, verbose=False,
         )
         assert n_removed == 1
-        assert len(meta_out) == 1
+        assert meta_out["MJD"].tolist() == [59620.5]
 
-    def test_filter_warns_without_night_or_mjd(self):
+    def test_filter_warns_without_night_or_mjd(self, synthetic_bad_period):
         """Test that filter warns when no NIGHT or MJD column exists."""
-        import pandas as pd
         import warnings
         from desisky.data import filter_known_contamination
 
@@ -740,14 +803,35 @@ class TestQualityFilter:
         assert len(meta) == 9176
         assert flux.shape[0] == 9176
 
-    def test_exclude_known_bad_true_removes_data(self):
-        """Test that SkySpecVAC with exclude_known_bad=True removes data."""
+    def test_default_loader_keeps_all_observations(self):
+        """The default loader returns every DR1 observation."""
         from desisky.data import SkySpecVAC
 
         pytest.importorskip("speclite")
         pytest.importorskip("astropy")
 
-        vac = SkySpecVAC(version="v1.0", download=False, exclude_known_bad=True)
+        vac = SkySpecVAC(version="v1.0", download=False)
+        assert vac.exclude_known_bad is True
         _, flux, meta = vac.load()
-        assert len(meta) < 9176
+        assert len(meta) == 9176
+        assert flux.shape[0] == 9176
+
+    def test_exclude_known_bad_applies_listed_periods(self, synthetic_bad_period):
+        """SkySpecVAC removes the observations of a listed period."""
+        from desisky.data import SkySpecVAC
+        from desisky.data.skyspec import load_skyspec_vac
+
+        pytest.importorskip("speclite")
+        pytest.importorskip("astropy")
+
+        start, end, _ = synthetic_bad_period
+        vac = SkySpecVAC(version="v1.0", download=False, exclude_known_bad=True)
+        _, _, raw = load_skyspec_vac(vac.path)
+        in_period = (raw["NIGHT"] >= start) & (raw["NIGHT"] <= end)
+        assert in_period.sum() > 0
+
+        _, flux, meta = vac.load()
+        assert len(meta) == 9176 - in_period.sum()
         assert flux.shape[0] == len(meta)
+        assert not ((meta["NIGHT"] >= start) & (meta["NIGHT"] <= end)).any()
+        assert meta["EXPID"].tolist() == raw.loc[~in_period, "EXPID"].tolist()
