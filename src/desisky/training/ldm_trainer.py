@@ -371,6 +371,11 @@ class LDMTrainingConfig:
         Expected keys: ``"mean"`` (list), ``"scale"`` (list), and
         ``"columns"`` (list of feature names). If provided, stored in
         checkpoint metadata for automatic normalization at inference time.
+    provenance : dict | None, default None
+        Record of the data and partition the run used (dataset and split
+        manifest hashes, training and validation EXPIDs, git revision, seed,
+        batch size), as built by ``desisky.data._manifest.run_provenance``.
+        Stored under ``meta["provenance"]`` in the checkpoint.
 
     Examples
     --------
@@ -405,6 +410,7 @@ class LDMTrainingConfig:
     random_seed: int = 42
     val_expids: Optional[list] = None
     conditioning_scaler: Optional[dict] = None
+    provenance: Optional[dict] = None
 
     def __post_init__(self):
         if self.patience is not None and self.patience < 1:
@@ -840,6 +846,8 @@ class LatentDiffusionTrainer:
             "training": {
                 "date": datetime.now().isoformat(),
                 "epoch": epoch,
+                # The checkpoint is written when the validation loss improves.
+                "best_validation_epoch": epoch,
                 "val_loss": float(val_loss),
                 "train_loss": float(self.history.train_losses[-1]),
                 "sigma_data": self.config.sigma_data,
@@ -855,9 +863,13 @@ class LatentDiffusionTrainer:
                     "p_mean": self.config.p_mean,
                     "p_std": self.config.p_std,
                     "ema_decay": self.config.ema_decay,
+                    "early_stop_on_ema": self.config.early_stop_on_ema,
                     "patience": self.config.patience,
+                    "random_seed": self.config.random_seed,
                 },
             },
+            **({"provenance": self.config.provenance}
+               if self.config.provenance is not None else {}),
         }
 
         save(save_path, self.model, metadata)

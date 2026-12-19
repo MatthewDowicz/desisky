@@ -346,6 +346,17 @@ desisky-train-vae --epochs 100 --wandb
 # LDM (per-variant: dark, moon, twilight)
 desisky-train-ldm --variant dark --epochs 200
 desisky-train-ldm --variant moon --epochs 300 --wandb --vae-path my_vae.eqx
+
+# Train every model on one fixed train/validation/test partition.
+# --split-manifest replaces the random --val-split: exposures are matched by
+# EXPID, each model's eligibility flag is applied, and the test exposures are
+# never loaded. The LDM needs the VAE that was trained on the same partition.
+desisky-train-vae --data-path flux_clean.npz --metadata-path metadata_clean.csv \
+    --split-manifest split_manifest.csv --epochs 100 --run-name my_vae
+desisky-train-ldm --variant dark --vae-path my_vae.eqx \
+    --data-path metadata_clean.csv --flux-path flux_clean.npy \
+    --split-manifest split_manifest.csv
+desisky-train-broadband --data-path metadata_moon.csv --split-manifest split_manifest.csv
 ```
 
 All training scripts support:

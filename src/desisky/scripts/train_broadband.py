@@ -17,6 +17,12 @@ Usage:
     desisky-train-broadband --epochs 500
     desisky-train-broadband --epochs 1000 --wandb
     desisky-train-broadband --data-path my_moon_data.fits --epochs 200
+
+With ``--split-manifest`` the training and validation exposures come from a
+fixed partition shared with the other models instead of ``--val-split``:
+
+    desisky-train-broadband --data-path metadata_moon.csv \
+        --split-manifest split_manifest.csv --epochs 2000
 """
 
 import argparse
@@ -72,6 +78,15 @@ def parse_args():
                              "MOONSEP, OBSALT, MOONALT, MOONFRAC, TRANSPARENCY_GFA, "
                              "ECLIPSE_FRAC, V, g, r, z. Auto-detected by extension. "
                              "Default: download DESI moon-contaminated subset")
+    parser.add_argument("--split-manifest", type=str, default=None,
+                        help="Split manifest (CSV) holding the fixed "
+                             "train/validation/test partition shared by all "
+                             "models. When given, no random split is drawn: "
+                             "the exposures are matched by EXPID, the "
+                             "model's eligibility flag is applied, and the "
+                             "reserved test exposures are never loaded"
+                             ". Requires --data-path (rows are joined by "
+                             "EXPID, so their order does not matter)")
     # Checkpointing
     parser.add_argument("--run-name", type=str, default="broadband_moon")
     parser.add_argument("--save-dir", type=str, default=None)
@@ -103,6 +118,16 @@ def main():
     print("DESI Sky Broadband MLP Training (Moon-Contaminated)")
     print("=" * 80)
 
+    selection = None
+    if args.split_manifest:
+        if not args.data_path:
+            sys.exit("--split-manifest requires --data-path")
+        from desisky.data import SplitManifestError, load_split_manifest
+        try:
+            selection = load_split_manifest(args.split_manifest).select("moon_mlp")
+        except SplitManifestError as error:
+            sys.exit(f"Error: {error}")
+
     # [1/5] Load Data
     print("\n[1/5] Loading moon-contaminated sky spectra...")
     if args.data_path:
@@ -126,8 +151,9 @@ def main():
 
         print(f"  Loaded user data from {args.data_path} ({len(metadata):,} rows)")
 
-        # Remove known contaminated observations
-        if not args.no_quality_filter:
+        # Remove known contaminated observations. With a split manifest the
+        # membership is fixed, so nothing is filtered here.
+        if not args.no_quality_filter and selection is None:
             from desisky.data import filter_known_contamination
             metadata, _, _ = filter_known_contamination(
                 metadata, verbose=True,
@@ -157,15 +183,42 @@ def main():
             metadata=metadata, flux=flux, input_features=INPUT_FEATURES,
         )
 
-    # [2/5] Create Train/Test Split
-    print("\n[2/5] Creating train/test split...")
-    dataset_size = len(dataset)
-    test_size = int(args.val_split * dataset_size)
-    train_size = dataset_size - test_size
+    # [2/5] Create Train/Validation Split
+    # ``test_set`` and ``test_loader`` hold the validation exposures: they are
+    # used for checkpoint selection and for the training diagnostics.
+    provenance = None
+    if selection is not None:
+        print("\n[2/5] Taking the train/validation partition from the split manifest...")
+        from desisky.data import SplitManifestError, locate_by_expid
+        from desisky.data._manifest import describe_files, run_provenance
+        try:
+            train_rows = locate_by_expid(
+                metadata, selection.train_expids, selection.train_nights)
+            val_rows = locate_by_expid(
+                metadata, selection.validation_expids, selection.validation_nights)
+            dataset_record = describe_files(args.data_path)
+        except SplitManifestError as error:
+            sys.exit(f"Error: {args.data_path}: {error}")
+        used = np.concatenate([train_rows, val_rows])
+        if not (np.isfinite(inputs[used]).all() and np.isfinite(targets[used]).all()):
+            sys.exit("Error: non-finite inputs or magnitudes in the selected exposures")
+        train_set = torch.utils.data.Subset(dataset, train_rows.tolist())
+        test_set = torch.utils.data.Subset(dataset, val_rows.tolist())
+        print(f"  Train: {len(train_set):,} | Validation: {len(test_set):,} | "
+              f"Reserved test (not loaded): {selection.n_test:,}")
+        provenance = run_provenance(
+            selection, dataset_record, seed=args.seed, batch_size=args.batch_size,
+            input_features=INPUT_FEATURES, preprocessing=None,
+        )
+    else:
+        print("\n[2/5] Creating train/test split...")
+        dataset_size = len(dataset)
+        test_size = int(args.val_split * dataset_size)
+        train_size = dataset_size - test_size
 
-    gen = torch.Generator().manual_seed(args.seed)
-    train_set, test_set = random_split(dataset, [train_size, test_size], generator=gen)
-    print(f"  Train: {len(train_set):,} | Test: {len(test_set):,}")
+        gen = torch.Generator().manual_seed(args.seed)
+        train_set, test_set = random_split(dataset, [train_size, test_size], generator=gen)
+        print(f"  Train: {len(train_set):,} | Test: {len(test_set):,}")
 
     # Record the validation EXPIDs in the checkpoint (as the LDM trainer does) so
     # the held-out set can be rebuilt later with desisky.data.get_validation_mask.
@@ -206,8 +259,9 @@ def main():
         print_every=args.print_every,
         validate_every=args.validate_every,
         seed=args.seed,
-        val_split=args.val_split,
+        val_split=None if selection is not None else args.val_split,
         val_expids=val_expids,
+        provenance=provenance,
     )
 
     # wandb setup
@@ -271,7 +325,8 @@ def main():
     )
     trained_model, history = trainer.train(train_loader, test_loader)
 
-    print(f"\nBest test loss: {history.best_test_loss:.6f} (epoch {history.best_epoch})")
+    held_out = "validation" if selection is not None else "test"
+    print(f"\nBest {held_out} loss: {history.best_test_loss:.6f} (epoch {history.best_epoch})")
 
 
 if __name__ == "__main__":

@@ -78,6 +78,11 @@ class VAETrainingConfig:
         ``meta["training"]["val_expids"]`` (same place as LDM and broadband
         checkpoints) so the held-out set can be rebuilt with
         :func:`desisky.data.get_validation_mask`.
+    provenance : dict | None, default None
+        Record of the data and partition the run used (dataset and split
+        manifest hashes, training and validation EXPIDs, git revision, seed,
+        batch size), as built by ``desisky.data._manifest.run_provenance``.
+        Stored under ``meta["provenance"]`` in the checkpoint.
 
     Examples
     --------
@@ -122,6 +127,7 @@ class VAETrainingConfig:
     random_seed: int = 42
     val_split: Optional[float] = None
     val_expids: Optional[list] = None
+    provenance: Optional[dict] = None
 
 
 @dataclass
@@ -593,6 +599,8 @@ class VAETrainer:
             "training": {
                 "date": datetime.now().isoformat(),
                 "epoch": epoch,
+                # The checkpoint is written when the validation loss improves.
+                "best_validation_epoch": epoch,
                 "test_loss": float(test_loss),
                 "train_loss": float(self.history.train_losses[-1])
                 if self.history.train_losses
@@ -608,6 +616,7 @@ class VAETrainer:
                     "beta": self.config.beta,
                     "lam": self.config.lam,
                     "kernel_sigma": self.config.kernel_sigma,
+                    "clip_gradients": self.config.clip_gradients,
                     "random_seed": self.config.random_seed,
                     "val_split": self.config.val_split,
                 },
@@ -617,6 +626,8 @@ class VAETrainer:
                 **({"val_expids": [int(e) for e in self.config.val_expids]}
                    if self.config.val_expids is not None else {}),
             },
+            **({"provenance": self.config.provenance}
+               if self.config.provenance is not None else {}),
         }
 
         # Save checkpoint

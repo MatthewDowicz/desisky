@@ -61,6 +61,11 @@ class TrainingConfig:
         ``meta["training"]["val_expids"]`` (same place as LDM checkpoints) so
         the held-out set can be rebuilt with
         :func:`desisky.data.get_validation_mask`.
+    provenance : dict | None, default None
+        Record of the data and partition the run used (dataset and split
+        manifest hashes, training and validation EXPIDs, git revision, seed,
+        batch size), as built by ``desisky.data._manifest.run_provenance``.
+        Stored under ``meta["provenance"]`` in the checkpoint.
 
     Examples
     --------
@@ -85,6 +90,7 @@ class TrainingConfig:
     seed: Optional[int] = None
     val_split: Optional[float] = None
     val_expids: Optional[list] = None
+    provenance: Optional[dict] = None
 
 
 @dataclass
@@ -267,17 +273,18 @@ class BroadbandTrainer:
         # Main training loop
         for epoch in range(self.config.epochs):
             epoch_train_loss = 0.0
-            batch_count = 0
+            n_samples = 0
 
-            # Training step
+            # Training step. The epoch loss is the mean over observations, so
+            # a smaller final batch counts in proportion to its size.
             for inputs, targets, _ in train_loader:
                 self.model, opt_state, train_loss = make_step(
                     self.model, opt_state, inputs, targets
                 )
-                epoch_train_loss += float(train_loss)
-                batch_count += 1
+                epoch_train_loss += float(train_loss) * len(inputs)
+                n_samples += len(inputs)
 
-            epoch_train_loss /= batch_count
+            epoch_train_loss /= n_samples
             self.history.train_losses.append(epoch_train_loss)
 
             # Log training metrics to wandb
@@ -328,11 +335,13 @@ class BroadbandTrainer:
 
         Returns
         -------
-        avg_loss : jnp.ndarray
-            Average loss over the test set.
+        avg_loss : float
+            Mean loss over the observations of the set. Each batch counts in
+            proportion to its size, so an incomplete final batch is not
+            over-weighted.
         """
-        avg_loss = 0.0
-        n_batches = 0
+        total_loss = 0.0
+        n_samples = 0
 
         for inputs, targets, _ in test_loader:
             batch_loss = loss_func(
@@ -342,10 +351,10 @@ class BroadbandTrainer:
                 loss_name=self.config.loss,
                 huber_delta=self.config.huber_delta,
             )
-            avg_loss += batch_loss
-            n_batches += 1
+            total_loss += float(batch_loss) * len(inputs)
+            n_samples += len(inputs)
 
-        return avg_loss / max(n_batches, 1)
+        return total_loss / max(n_samples, 1)
 
     def _save_checkpoint(
         self, epoch: int, test_loss: float, test_loader: DataLoader
@@ -397,6 +406,8 @@ class BroadbandTrainer:
             "training": {
                 "date": datetime.now().isoformat(),
                 "epoch": epoch,
+                # The checkpoint is written when the validation loss improves.
+                "best_validation_epoch": epoch,
                 "test_loss": float(test_loss),
                 "train_loss": float(self.history.train_losses[-1])
                 if self.history.train_losses
@@ -420,6 +431,8 @@ class BroadbandTrainer:
                 **({"val_expids": [int(e) for e in self.config.val_expids]}
                    if self.config.val_expids is not None else {}),
             },
+            **({"provenance": self.config.provenance}
+               if self.config.provenance is not None else {}),
         }
 
         # Save checkpoint

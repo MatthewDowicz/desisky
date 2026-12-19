@@ -143,6 +143,15 @@ def init_wandb_run(
     config: dict[str, Any] = {
         "training": asdict(training_config),
     }
+    # The checkpoint keeps the full provenance record. The run config gets it
+    # without the lists of EXPIDs, which are long and identified by the hash
+    # of the split manifest.
+    provenance = config["training"].pop("provenance", None)
+    if provenance is not None:
+        config["provenance"] = {
+            k: v for k, v in provenance.items()
+            if k not in ("train_expids", "validation_expids")
+        }
 
     if model_config is not None:
         config["model"] = model_config

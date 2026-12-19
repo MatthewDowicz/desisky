@@ -15,6 +15,17 @@ Usage:
     desisky-train-ldm --variant dark --epochs 200
     desisky-train-ldm --variant moon --epochs 300 --wandb
     desisky-train-ldm --variant twilight --vae-path my_vae.eqx
+
+With ``--split-manifest`` the training and validation exposures come from a
+fixed partition shared with the other models instead of ``--val-split``. The
+InfoVAE given by ``--vae-path`` must have been trained on that partition:
+
+    desisky-train-ldm --variant dark --vae-path infovae.eqx \
+        --data-path metadata_clean.csv --flux-path flux_clean.npy \
+        --split-manifest split_manifest.csv
+
+sigma_data and the conditioning means and standard deviations are computed
+from the training exposures only and then applied to the validation set.
 """
 
 import argparse
@@ -73,6 +84,54 @@ def _drop_nonfinite_rows(flux, conditioning, metadata):
         conditioning = conditioning[finite_mask]
         metadata = metadata.loc[finite_mask].reset_index(drop=True)
     return flux, conditioning, metadata
+
+
+def vae_checkpoint_record(path, vae_meta, selection):
+    """Identity of the InfoVAE checkpoint, after checking it shares the partition.
+
+    The checkpoint must record the split manifest that ``selection`` was read
+    from, and none of the exposures it was trained on may be a validation
+    exposure of this model. Exits with a message otherwise.
+
+    Returns
+    -------
+    dict
+        Path, SHA-256 and training record of the checkpoint, for the header
+        of the LDM checkpoint.
+    """
+    from desisky.data import sha256sum
+
+    provenance = vae_meta.get("provenance") or {}
+    recorded = provenance.get("split_manifest", {}).get("sha256")
+    if recorded is None:
+        sys.exit(
+            f"Error: {path} does not record a split manifest. With "
+            "--split-manifest the InfoVAE must have been trained on the same "
+            "partition (train it with --split-manifest first)."
+        )
+    if recorded != selection.manifest_sha256:
+        sys.exit(
+            f"Error: {path} was trained with a different split manifest "
+            f"({recorded[:12]}...) than {selection.manifest_path} "
+            f"({selection.manifest_sha256[:12]}...)."
+        )
+    seen_in_training = set(provenance.get("train_expids", []))
+    leaked = seen_in_training & {int(e) for e in selection.validation_expids}
+    if not seen_in_training or leaked:
+        sys.exit(
+            f"Error: {path}: {len(leaked)} validation exposures of this model "
+            "were used to train the InfoVAE, or its training exposures are "
+            "not recorded."
+        )
+    return {
+        "path": str(Path(path).resolve()),
+        "sha256": sha256sum(Path(path)),
+        "split_manifest_sha256": recorded,
+        "git_revision": provenance.get("git_revision"),
+        "best_validation_epoch": vae_meta.get("training", {}).get("best_validation_epoch"),
+        "arch": vae_meta.get("arch"),
+        "counts": provenance.get("counts"),
+    }
 
 
 def make_ldm_epoch_callback(
@@ -224,6 +283,16 @@ def parse_args():
                              "Default: download DESI subset for variant")
     parser.add_argument("--flux-path", type=str, default=None,
                         help="Path to .npy flux array. Required when --data-path is .csv")
+    parser.add_argument("--split-manifest", type=str, default=None,
+                        help="Split manifest (CSV) holding the fixed "
+                             "train/validation/test partition shared by all "
+                             "models. When given, no random split is drawn: "
+                             "the exposures are matched by EXPID, the "
+                             "variant's eligibility flag is applied, the "
+                             "conditioning columns of --data-path are used as "
+                             "stored, and the reserved test exposures are "
+                             "never loaded or encoded. Requires --data-path "
+                             "(metadata .csv), --flux-path and --vae-path")
     # Checkpointing
     parser.add_argument("--run-name", type=str, default=None,
                         help="Run name (default: ldm_<variant>)")
@@ -259,6 +328,15 @@ def main():
     print(f"DESI LDM Training — {variant} (meta_dim={meta_dim})")
     print("=" * 80)
 
+    if args.split_manifest:
+        if args.vae_path is None:
+            sys.exit("--split-manifest requires --vae-path: the InfoVAE trained "
+                     "on the same partition")
+        if not (args.data_path and args.flux_path
+                and Path(args.data_path).suffix.lower() == ".csv"):
+            sys.exit("--split-manifest requires --data-path <metadata.csv> and "
+                     "--flux-path <flux.npy>")
+
     # [1/7] Load VAE
     print("\n[1/7] Loading VAE encoder...")
     vae, vae_meta = load_or_builtin("vae", path=args.vae_path)
@@ -285,7 +363,45 @@ def main():
 
     # [2/7] Load Data
     print(f"\n[2/7] Loading {variant} sky spectra...")
-    if args.data_path:
+    metadata = None
+    partitioned = None
+    if args.split_manifest:
+        import pandas as pd
+        from desisky.data import SkySpecVAC, SplitManifestError
+        from desisky.data._manifest import load_partitioned_data
+        try:
+            partitioned = load_partitioned_data(
+                args.split_manifest, f"{variant}_ldm", args.flux_path, args.data_path)
+        except SplitManifestError as error:
+            sys.exit(f"Error: {error}")
+        selection = partitioned.selection
+        vae_record = vae_checkpoint_record(args.vae_path, vae_meta, selection)
+
+        # Training rows first, then validation rows. The reserved test
+        # exposures are not in these arrays, so they are never encoded.
+        flux = np.concatenate([partitioned.train_flux, partitioned.validation_flux])
+        metadata = pd.concat(
+            [partitioned.train_metadata, partitioned.validation_metadata],
+            ignore_index=True,
+        )
+        train_idx = np.arange(len(partitioned.train_flux))
+        val_idx = len(train_idx) + np.arange(len(partitioned.validation_flux))
+
+        # The conditioning columns are used as stored in the dataset.
+        absent = [c for c in cond_cols if c not in metadata.columns]
+        if absent:
+            sys.exit(f"Error: {args.data_path} lacks the conditioning columns {absent}")
+        conditioning = metadata[cond_cols].to_numpy().astype(np.float32)
+        if not np.isfinite(conditioning).all():
+            sys.exit("Error: non-finite conditioning values in the selected exposures")
+        # The wavelength grid is only needed for the wandb figures.
+        wavelength = None
+        if args.wandb:
+            wavelength, _, _ = SkySpecVAC(version="v1.0", download=True,
+                                          exclude_known_bad=False).load()
+        print(f"  Train: {len(train_idx):,} | Validation: {len(val_idx):,} | "
+              f"Reserved test (not loaded): {selection.n_test:,}")
+    elif args.data_path:
         p = Path(args.data_path)
         ext = p.suffix.lower()
 
@@ -399,21 +515,44 @@ def main():
 
     # [4/7] Compute sigma_data and fit conditioning scaler
     print("\n[4/7] Computing sigma_data and conditioning scaler...")
-    sigma_data = float(compute_sigma_data(latents))
-    print(f"  sigma_data = {sigma_data:.4f}")
 
-    # Train/val split
-    rng = np.random.default_rng(args.seed)
-    n_total = len(latents)
-    n_val = int(args.val_split * n_total)
-    perm = rng.permutation(n_total)
-    train_idx = perm[n_val:]
-    val_idx = perm[:n_val]
+    # Train/val split (already fixed when a split manifest is given)
+    if partitioned is None:
+        rng = np.random.default_rng(args.seed)
+        n_total = len(latents)
+        n_val = int(args.val_split * n_total)
+        perm = rng.permutation(n_total)
+        train_idx = perm[n_val:]
+        val_idx = perm[:n_val]
     print(f"  Train: {len(train_idx):,} | Val: {len(val_idx):,}")
 
-    # Fit scaler on training conditioning only
+    # Both statistics come from the training rows only and are then applied
+    # unchanged to the validation rows.
+    sigma_data = float(compute_sigma_data(latents[train_idx]))
+    print(f"  sigma_data = {sigma_data:.4f} (training latents)")
     scaler = fit_conditioning_scaler(conditioning[train_idx], cond_cols)
     cond_norm = normalize_conditioning(conditioning, scaler)
+
+    # Validation EXPIDs, and the record of what the run used
+    val_expids = None
+    provenance = None
+    if metadata is not None and "EXPID" in metadata.columns:
+        val_expids = metadata["EXPID"].iloc[val_idx].astype(int).tolist()
+    if partitioned is not None:
+        from desisky.data._manifest import run_provenance
+        provenance = run_provenance(
+            selection, partitioned.dataset, seed=args.seed,
+            batch_size=args.batch_size,
+            variant=variant,
+            vae_checkpoint=vae_record,
+            preprocessing={
+                "fitted_on": "train",
+                "n_train": int(len(train_idx)),
+                "sigma_data": sigma_data,
+                "conditioning_scaler": scaler,
+                "latent_encoding": "posterior sample of the frozen InfoVAE",
+            },
+        )
 
     # [5/7] Create DataLoaders
     print("\n[5/7] Creating data loaders...")
@@ -453,6 +592,8 @@ def main():
         validate_every=args.validate_every,
         patience=args.patience,
         conditioning_scaler=scaler,
+        val_expids=val_expids,
+        provenance=provenance,
     )
 
     # wandb setup

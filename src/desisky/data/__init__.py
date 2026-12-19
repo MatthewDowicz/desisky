@@ -5,6 +5,13 @@
 from .skyspec import SkySpecVAC, load_skyspec_vac, REGISTRY, DataSpec
 from ._core import default_root, download_file, sha256sum
 from ._splits import get_validation_mask
+from ._manifest import (
+    SplitManifest,
+    SplitManifestError,
+    SplitSelection,
+    load_split_manifest,
+    locate_by_expid,
+)
 from ._enrich import (
     compute_vband_magnitudes,
     load_eclipse_catalog,
@@ -44,6 +51,11 @@ __all__ = [
     "filter_known_contamination",
     "KNOWN_BAD_PERIODS",
     "get_validation_mask",
+    "SplitManifest",
+    "SplitManifestError",
+    "SplitSelection",
+    "load_split_manifest",
+    "locate_by_expid",
     "measure_airglow_intensities",
     "compute_broadband_mags",
     "LINE_BANDS",

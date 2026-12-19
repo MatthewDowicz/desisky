@@ -17,6 +17,13 @@ Usage:
     desisky-train-vae --epochs 100
     desisky-train-vae --epochs 200 --wandb --wandb-project my-vae
     desisky-train-vae --data-path my_spectra.npz --epochs 50
+
+With ``--split-manifest`` the training and validation exposures come from a
+fixed partition shared with the other models instead of ``--val-split``:
+
+    desisky-train-vae --data-path flux_clean.npz \
+        --metadata-path metadata_clean.csv \
+        --split-manifest split_manifest.csv --epochs 100
 """
 
 import argparse
@@ -149,6 +156,19 @@ def parse_args():
                         help="Path to user .npz (required key: flux (N,7781)). "
                              "Wavelength grid is hardcoded to the DESI grid. "
                              "Default: full DESI SkySpecVAC")
+    parser.add_argument("--metadata-path", type=str, default=None,
+                        help="CSV with the metadata of --data-path, row for "
+                             "row. Used only with --split-manifest, where it "
+                             "is required and its EXPID and NIGHT are checked "
+                             "against the manifest")
+    parser.add_argument("--split-manifest", type=str, default=None,
+                        help="Split manifest (CSV) holding the fixed "
+                             "train/validation/test partition shared by all "
+                             "models. When given, no random split is drawn: "
+                             "the exposures are matched by EXPID, the "
+                             "model's eligibility flag is applied, and the "
+                             "reserved test exposures are never loaded"
+                             ". Requires --data-path and --metadata-path")
     # Checkpointing
     parser.add_argument("--run-name", type=str, default="sky_vae")
     parser.add_argument("--save-dir", type=str, default=None)
@@ -184,7 +204,25 @@ def main():
     from desisky.data import SkySpecVAC
     quality_filter = not args.no_quality_filter
 
-    if args.data_path:
+    partitioned = None
+    if args.split_manifest:
+        if not (args.data_path and args.metadata_path):
+            sys.exit("--split-manifest requires --data-path and --metadata-path")
+        from desisky.data import SplitManifestError
+        from desisky.data._manifest import load_partitioned_data
+        try:
+            partitioned = load_partitioned_data(
+                args.split_manifest, "infovae", args.data_path, args.metadata_path)
+        except SplitManifestError as error:
+            sys.exit(f"Error: {error}")
+        metadata = None
+        # The wavelength grid is only needed for the wandb figures.
+        wavelength = None
+        if args.wandb:
+            wavelength, _, _ = SkySpecVAC(version="v1.0", download=True,
+                                          exclude_known_bad=False).load()
+        print(f"  Loaded the InfoVAE exposures of {args.split_manifest}")
+    elif args.data_path:
         data = np.load(args.data_path)
         flux = data["flux"]
         metadata = None
@@ -207,37 +245,55 @@ def main():
         wavelength, flux, metadata = vac.load()
         print(f"  Loaded {len(metadata):,} spectra from DESI SkySpecVAC")
 
-    # Classify sky conditions (for latent corner coloring during wandb)
-    test_conditions = None
-    if metadata is not None:
-        test_conditions = classify_sky_condition(metadata)
-
-    # [2/5] Create Train/Test Split
-    print("\n[2/5] Creating train/test split...")
-    n_total = len(flux)
-    n_test = int(args.val_split * n_total)
-    n_train = n_total - n_test
-
-    rng = np.random.default_rng(args.seed)
-    perm = rng.permutation(n_total)
-    train_idx = perm[:n_train]
-    test_idx = perm[n_train:]
-
-    train_flux = flux[train_idx]
-    test_flux = flux[test_idx]
-    if test_conditions is not None:
-        test_conditions = test_conditions[test_idx]
-    print(f"  Train: {n_train:,} | Test: {n_test:,}")
-
-    # Record the held-out EXPIDs in the checkpoint (as the LDM trainer does) so
-    # the validation set can be rebuilt later with desisky.data.get_validation_mask.
-    val_expids = None
-    if metadata is not None and "EXPID" in metadata.columns:
-        val_expids = metadata["EXPID"].iloc[test_idx].astype(int).tolist()
-        print(f"  Storing {len(val_expids):,} validation EXPIDs in checkpoint metadata")
+    # [2/5] Create Train/Validation Split
+    # ``test_flux`` and ``test_loader`` hold the validation exposures: they are
+    # used for checkpoint selection and for the training diagnostics.
+    provenance = None
+    if partitioned is not None:
+        print("\n[2/5] Taking the train/validation partition from the split manifest...")
+        from desisky.data._manifest import run_provenance
+        selection = partitioned.selection
+        flux = train_flux = partitioned.train_flux
+        test_flux = partitioned.validation_flux
+        test_conditions = classify_sky_condition(partitioned.validation_metadata)
+        val_expids = [int(e) for e in selection.validation_expids]
+        print(f"  Train: {len(train_flux):,} | Validation: {len(test_flux):,} | "
+              f"Reserved test (not loaded): {selection.n_test:,}")
+        provenance = run_provenance(
+            selection, partitioned.dataset, seed=args.seed,
+            batch_size=args.batch_size, preprocessing=None,
+        )
     else:
-        print("  Warning: no metadata with EXPID; the validation split will not be "
-              "recoverable from the checkpoint")
+        # Classify sky conditions (for latent corner coloring during wandb)
+        test_conditions = None
+        if metadata is not None:
+            test_conditions = classify_sky_condition(metadata)
+
+        print("\n[2/5] Creating train/test split...")
+        n_total = len(flux)
+        n_test = int(args.val_split * n_total)
+        n_train = n_total - n_test
+
+        rng = np.random.default_rng(args.seed)
+        perm = rng.permutation(n_total)
+        train_idx = perm[:n_train]
+        test_idx = perm[n_train:]
+
+        train_flux = flux[train_idx]
+        test_flux = flux[test_idx]
+        if test_conditions is not None:
+            test_conditions = test_conditions[test_idx]
+        print(f"  Train: {n_train:,} | Test: {n_test:,}")
+
+        # Record the held-out EXPIDs in the checkpoint (as the LDM trainer does) so
+        # the validation set can be rebuilt later with desisky.data.get_validation_mask.
+        val_expids = None
+        if metadata is not None and "EXPID" in metadata.columns:
+            val_expids = metadata["EXPID"].iloc[test_idx].astype(int).tolist()
+            print(f"  Storing {len(val_expids):,} validation EXPIDs in checkpoint metadata")
+        else:
+            print("  Warning: no metadata with EXPID; the validation split will not be "
+                  "recoverable from the checkpoint")
 
     # [3/5] Create DataLoaders
     # Use raw tensors (not TensorDataset) because VAETrainer iterates as
@@ -277,8 +333,9 @@ def main():
         print_every=args.print_every,
         validate_every=args.validate_every,
         random_seed=args.seed,
-        val_split=args.val_split,
+        val_split=None if partitioned is not None else args.val_split,
         val_expids=val_expids,
+        provenance=provenance,
     )
 
     # wandb setup
@@ -313,7 +370,8 @@ def main():
     )
     trained_model, history = trainer.train(train_loader, test_loader)
 
-    print(f"\nBest test loss: {history.best_test_loss:.6f} (epoch {history.best_epoch})")
+    held_out = "validation" if partitioned is not None else "test"
+    print(f"\nBest {held_out} loss: {history.best_test_loss:.6f} (epoch {history.best_epoch})")
 
 
 if __name__ == "__main__":

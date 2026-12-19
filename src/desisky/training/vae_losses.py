@@ -89,7 +89,9 @@ def mmd_rbf_biased(
     x: jnp.ndarray,
     y: jnp.ndarray,
     *,
-    sigma: float = 1.0
+    sigma: float = 1.0,
+    x_weights: jnp.ndarray | None = None,
+    y_weights: jnp.ndarray | None = None,
 ) -> jnp.ndarray:
     """
     Compute biased MMD² estimate using RBF kernel.
@@ -109,6 +111,10 @@ def mmd_rbf_biased(
         Samples from second distribution. Shape: (m, d).
     sigma : float, default 1.0
         RBF kernel bandwidth.
+    x_weights, y_weights : jnp.ndarray | None, default None
+        Weights of the rows of ``x`` and ``y``, each summing to 1. A row with
+        weight 0 has no effect. With both None every row counts equally,
+        which is the same as weights ``1/n`` and ``1/m``.
 
     Returns
     -------
@@ -128,9 +134,17 @@ def mmd_rbf_biased(
     >>> y = jr.normal(jr.PRNGKey(1), (100, 8))
     >>> mmd = mmd_rbf_biased(x, y, sigma=0.5)
     """
-    xx = _rbf_kernel(x, x, sigma=sigma).mean()
-    yy = _rbf_kernel(y, y, sigma=sigma).mean()
-    xy = _rbf_kernel(x, y, sigma=sigma).mean()
+    if x_weights is None and y_weights is None:
+        xx = _rbf_kernel(x, x, sigma=sigma).mean()
+        yy = _rbf_kernel(y, y, sigma=sigma).mean()
+        xy = _rbf_kernel(x, y, sigma=sigma).mean()
+        return xx + yy - 2 * xy
+
+    wx = jnp.full(x.shape[0], 1.0 / x.shape[0]) if x_weights is None else x_weights
+    wy = jnp.full(y.shape[0], 1.0 / y.shape[0]) if y_weights is None else y_weights
+    xx = wx @ _rbf_kernel(x, x, sigma=sigma) @ wx
+    yy = wy @ _rbf_kernel(y, y, sigma=sigma) @ wy
+    xy = wx @ _rbf_kernel(x, y, sigma=sigma) @ wy
     return xx + yy - 2 * xy
 
 
@@ -141,7 +155,8 @@ def vae_loss_infovae(
     *,
     beta: float = 1.0,
     lam: float = 10.0,
-    kernel_sigma: float | str = "auto"
+    kernel_sigma: float | str = "auto",
+    weights: jnp.ndarray | None = None,
 ) -> tuple[jnp.ndarray, Dict[str, jnp.ndarray]]:
     """
     InfoVAE-MMD objective for training a VAE.
@@ -173,6 +188,13 @@ def vae_loss_infovae(
     kernel_sigma : float or "auto", default "auto"
         Bandwidth for RBF kernel in MMD computation.
         If "auto", uses heuristic σ = √(2/latent_dim).
+    weights : jnp.ndarray | None, default None
+        Non-negative weight of each row of ``x``, shape ``(batch_size,)``.
+        The three terms become weighted means over the rows, so the loss of
+        a batch padded to a fixed size, with weight 0 on the padding rows,
+        equals the loss of the unpadded rows; the padding has no effect on
+        the value or the gradient. The MMD term weights the prior samples
+        in the same way. None gives every row the same weight.
 
     Returns
     -------
@@ -216,8 +238,14 @@ def vae_loss_infovae(
     # Forward pass through VAE
     out = model(x, key)
 
+    if weights is not None:
+        weights = weights / jnp.sum(weights)
+
     # 1. Reconstruction loss (MSE)
-    recon_loss = jnp.mean(optax.l2_loss(out["output"], x))
+    if weights is None:
+        recon_loss = jnp.mean(optax.l2_loss(out["output"], x))
+    else:
+        recon_loss = jnp.sum(weights * jnp.mean(optax.l2_loss(out["output"], x), axis=1))
 
     # 2. KL divergence: KL[q(z|x) ‖ N(0,I)]
     # Formula: -0.5 * Σ(1 + log(σ²) - μ² - σ²)
@@ -227,7 +255,12 @@ def vae_loss_infovae(
     # Without this, exp(logvar) can become huge → NaN gradients
     logvar = jnp.clip(logvar, -10.0, 10.0)
 
-    kl_loss = -0.5 * jnp.mean(1 + logvar - jnp.square(mean) - jnp.exp(logvar))
+    if weights is None:
+        kl_loss = -0.5 * jnp.mean(1 + logvar - jnp.square(mean) - jnp.exp(logvar))
+    else:
+        kl_loss = -0.5 * jnp.sum(
+            weights * jnp.mean(1 + logvar - jnp.square(mean) - jnp.exp(logvar), axis=1)
+        )
 
     # 3. MMD: Maximum Mean Discrepancy between q(z) and p(z) = N(0,I)
     z = out["latent"]  # (batch_size, latent_dim)
@@ -239,7 +272,9 @@ def vae_loss_infovae(
     # Sample from prior with same shape
     z_prior = jax.random.normal(key, shape=z.shape)
 
-    mmd_loss = mmd_rbf_biased(z, z_prior, sigma=kernel_sigma)
+    mmd_loss = mmd_rbf_biased(
+        z, z_prior, sigma=kernel_sigma, x_weights=weights, y_weights=weights,
+    )
 
     # Total InfoVAE loss
     total = recon_loss + beta * kl_loss + (lam - beta) * mmd_loss

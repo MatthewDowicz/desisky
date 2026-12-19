@@ -73,6 +73,33 @@ Supports three formats, auto-detected by extension:
 - CSV contains metadata columns; `--flux-path` points to a `.npy` flux array `(N, 7781)`
 - Auto-filtered by `--variant`; enrichment applied automatically
 
+### Training on a fixed partition (`--split-manifest`)
+
+All three training commands, and `scripts/nersc_train_vae.py`, accept
+`--split-manifest`: a CSV with one row per exposure, in the row order of the
+flux array, holding `EXPID`, `NIGHT`, `flux_row`, the eligibility flags
+`eligible_infovae`, `eligible_dark_ldm`, `eligible_moon_ldm`,
+`eligible_twilight_ldm`, `eligible_moon_mlp`, `eligible_ks91` and `split`
+(`train`, `validation` or `test`). It replaces the random `--val-split`:
+
+- exposures are matched by `EXPID`, and `NIGHT` and row order are checked
+  against the data; the run stops on any disagreement
+- the model's eligibility flag is applied within the existing partition;
+  nothing is filtered, dropped or drawn at random
+- validation exposures are used for checkpoint selection, early stopping and
+  the wandb figures; test exposures are counted but never loaded
+
+| Command | Also required |
+|---|---|
+| `desisky-train-vae`, `scripts/nersc_train_vae.py` | `--data-path` (`.npz` or `.npy` flux) and `--metadata-path` (CSV, same row order) |
+| `desisky-train-ldm` | `--data-path` (metadata CSV, conditioning columns used as stored), `--flux-path` and `--vae-path` (a VAE trained on the same manifest) |
+| `desisky-train-broadband` | `--data-path` (CSV in any row order; joined by `EXPID`) |
+
+For the LDM, `sigma_data` and the conditioning means and standard deviations
+are computed from the training exposures only. Each checkpoint records the
+dataset and manifest hashes, the training and validation EXPIDs, the git
+revision, seed and batch size under `provenance`.
+
 ### LDM Inference Conditioning (`--cond-path`)
 
 Accepts `.npz` or `.csv`:

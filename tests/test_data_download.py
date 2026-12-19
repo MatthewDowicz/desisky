@@ -412,7 +412,7 @@ def test_data_module_all_matches_exports():
     from desisky import data
 
     assert hasattr(data, "__all__")
-    assert len(data.__all__) == 24  # Includes spectral extraction + quality filter exports
+    assert len(data.__all__) == 29  # Includes spectral, quality filter and split manifest exports
 
     for symbol in data.__all__:
         assert hasattr(data, symbol), f"__all__ contains {symbol} but it's not exported"
