@@ -4,9 +4,9 @@
 
 """
 Tests for scripts/split_loa_paper.py on a small synthetic manifest: the
-candidate partitions, the objective and its minimum, the assignment of
-exposures to the split of their night, and the files and checks of the
-command line.
+candidate partitions of both methods, the objective and its minimum, the
+assignment of exposures to the split of their night, and the files and checks
+of the command line.
 """
 
 import importlib.util
@@ -89,14 +89,32 @@ def direct_objective(manifest, night_splits):
     )
 
 
-def candidate_night_splits(manifest, order, n_validation, n_test):
-    """The night assignment of one candidate, built without the script."""
+def free_nights(manifest):
     nights = np.sort(manifest["NIGHT"].unique())
-    free = nights[~np.isin(nights, ECLIPSE_NIGHTS)]
+    return nights[~np.isin(nights, ECLIPSE_NIGHTS)]
+
+
+def candidate_night_splits(manifest, validation, test):
+    """The night assignment of one candidate, built without the script.
+
+    ``validation`` and ``test`` are positions among the free nights.
+    """
+    nights = np.sort(manifest["NIGHT"].unique())
+    free = free_nights(manifest)
     role = pd.Series("train", index=nights)
-    role[free[order[:n_validation]]] = "validation"
-    role[free[order[n_validation:n_validation + n_test]]] = "test"
+    role[free[validation]] = "validation"
+    role[free[test]] = "test"
     return pd.DataFrame({"NIGHT": nights, "split": role.to_numpy()})
+
+
+def shuffle_candidates(n_candidates, seed):
+    """Candidates of the shuffle method for the 58 free nights of ``manifest``."""
+    return split.shuffle_candidates(58, n_candidates, 6, 6, np.random.default_rng(seed))
+
+
+def block_candidates(n_candidates, seed):
+    """Candidates of the blocks method: 58 free nights in 6 blocks."""
+    return split.block_candidates(58, n_candidates, 6, np.random.default_rng(seed))
 
 
 def move_first_exposure(table):
@@ -115,24 +133,64 @@ def chosen(manifest):
     return split.choose_partition(manifest, seed=42, **SMALL)
 
 
-class TestCandidates:
-    def test_same_seed_gives_the_same_candidates(self):
-        first = split.candidate_permutations(58, 50, seed=42)
-        assert np.array_equal(first, split.candidate_permutations(58, 50, seed=42))
-        assert not np.array_equal(first, split.candidate_permutations(58, 50, seed=43))
-        assert first.shape == (50, 58)
-        assert (np.sort(first, axis=1) == np.arange(58)).all()
+@pytest.fixture(scope="module")
+def chosen_in_blocks(manifest):
+    return split.choose_partition(manifest, method="blocks", seed=42, **SMALL)
 
-    def test_candidates_are_successive_permutations_of_the_nights(self, manifest):
-        nights = np.sort(manifest["NIGHT"].unique())
-        free = nights[~np.isin(nights, ECLIPSE_NIGHTS)]
-        order = split.candidate_permutations(len(free), 20, seed=42)
+
+class TestCandidates:
+    @pytest.mark.parametrize("draw", [shuffle_candidates, block_candidates])
+    def test_same_seed_gives_the_same_candidates(self, draw):
+        validation, test = draw(50, seed=42)
+        again = draw(50, seed=42)
+        other = draw(50, seed=43)
+        assert np.array_equal(validation, again[0]) and np.array_equal(test, again[1])
+        assert not np.array_equal(validation, other[0])
+        assert validation.shape == test.shape == (50, 6)
+        held_out = np.concatenate([validation, test], axis=1)
+        assert all(len(set(row)) == 12 for row in held_out.tolist())
+        assert held_out.min() >= 0 and held_out.max() < 58
+
+    def test_shuffle_candidates_are_successive_permutations_of_the_nights(self, manifest):
+        free = free_nights(manifest)
+        validation, test = shuffle_candidates(20, seed=42)
         rng = np.random.default_rng(42)
-        for row in order:
-            assert np.array_equal(free[row], rng.permutation(free))
+        for v, t in zip(validation, test):
+            shuffled = rng.permutation(free)
+            assert np.array_equal(free[v], shuffled[:6])
+            assert np.array_equal(free[t], shuffled[6:12])
+
+    def test_blocks_are_consecutive_and_follow_array_split(self):
+        blocks = split.night_blocks(771, 77)
+        assert [len(b) for b in blocks] == [11] + [10] * 76
+        assert np.array_equal(np.concatenate(blocks), np.arange(771))
+        assert [len(b) for b in split.night_blocks(58, 6)] == [10, 10, 10, 10, 9, 9]
+
+    def test_block_candidates_follow_the_written_procedure(self, manifest):
+        free = free_nights(manifest)
+        validation, test = block_candidates(20, seed=42)
+        rng = np.random.default_rng(42)
+        for v, t in zip(validation, test):
+            for b, block in enumerate(np.array_split(free, 6)):
+                first, second = rng.choice(block, size=2, replace=False)
+                assert (free[v[b]], free[t[b]]) == (first, second)
+
+    def test_block_candidates_take_one_night_of_each_kind_from_every_block(self):
+        validation, test = block_candidates(200, seed=3)
+        for b, block in enumerate(split.night_blocks(58, 6)):
+            assert np.isin(validation[:, b], block).all()
+            assert np.isin(test[:, b], block).all()
+            assert (validation[:, b] != test[:, b]).all()
+
+    def test_every_night_of_a_block_is_equally_likely(self):
+        validation, test = block_candidates(4000, seed=5)
+        for chosen in (validation, test):
+            share = np.bincount(chosen.ravel(), minlength=58) / len(chosen)
+            sizes = np.concatenate([np.full(len(b), len(b)) for b in split.night_blocks(58, 6)])
+            assert np.allclose(share, 1 / sizes, rtol=0, atol=0.03)
 
     def test_fractions_match_a_direct_count(self, manifest):
-        order = split.candidate_permutations(58, 25, seed=7)
+        validation, test = shuffle_candidates(25, seed=7)
         nights = np.sort(manifest["NIGHT"].unique())
         populations = split.objective_populations(manifest)
         counts = np.stack([
@@ -140,11 +198,11 @@ class TestCandidates:
             for mask in populations.values()
         ], axis=1)
         fractions = split.partition_fractions(
-            order, counts[~np.isin(nights, ECLIPSE_NIGHTS)], counts.sum(axis=0), 6, 6,
+            validation, test, counts[~np.isin(nights, ECLIPSE_NIGHTS)], counts.sum(axis=0),
         )
         values = split.objective(fractions)
         for k in (0, 11, 24):
-            night_splits = candidate_night_splits(manifest, order[k], 6, 6)
+            night_splits = candidate_night_splits(manifest, validation[k], test[k])
             expected = np.array(list(direct_fractions(manifest, night_splits).values()))
             assert np.allclose(fractions[k], expected, rtol=0, atol=1e-12)
             assert values[k] == pytest.approx(direct_objective(manifest, night_splits))
@@ -158,20 +216,40 @@ class TestCandidates:
 
 
 class TestChoice:
-    def test_winner_has_the_smallest_objective(self, manifest, chosen):
-        night_splits, selection = chosen
-        order = split.candidate_permutations(58, SMALL["n_candidates"], seed=42)
+    @pytest.mark.parametrize("method, draw", [
+        ("shuffle", shuffle_candidates), ("blocks", block_candidates),
+    ])
+    def test_winner_has_the_smallest_objective(self, manifest, method, draw):
+        night_splits, selection = split.choose_partition(
+            manifest, method=method, seed=42, **SMALL)
+        validation, test = draw(SMALL["n_candidates"], seed=42)
         values = [
-            direct_objective(manifest, candidate_night_splits(manifest, row, 6, 6))
-            for row in order
+            direct_objective(manifest, candidate_night_splits(manifest, v, t))
+            for v, t in zip(validation, test)
         ]
         winner = int(np.argmin(values))
+        assert selection["method"] == method
         assert selection["winning_candidate"] == winner
         assert selection["objective"] == pytest.approx(values[winner])
         assert selection["objective_over_all_candidates"]["minimum"] == selection["objective"]
-        expected = candidate_night_splits(manifest, order[winner], 6, 6)
+        assert selection["rms_deviation_percentage_points"] == pytest.approx(
+            100 * np.sqrt(values[winner] / 15))
+        expected = candidate_night_splits(manifest, validation[winner], test[winner])
         assert night_splits["NIGHT"].tolist() == expected["NIGHT"].tolist()
         assert night_splits["split"].tolist() == expected["split"].tolist()
+
+    def test_blocks_partition_has_one_night_of_each_kind_in_every_block(
+            self, manifest, chosen_in_blocks, chosen):
+        night_splits, _ = chosen_in_blocks
+        assert night_splits["split"].value_counts().to_dict() == {
+            "train": 48, "validation": 6, "test": 6,
+        }
+        role = night_splits.set_index("NIGHT")["split"]
+        assert (role[list(ECLIPSE_NIGHTS)] == "train").all()
+        for block in np.array_split(free_nights(manifest), 6):
+            assert role[block].value_counts().reindex(
+                ["validation", "test"], fill_value=0).tolist() == [1, 1]
+        assert night_splits["split"].tolist() != chosen[0]["split"].tolist()
 
     def test_night_counts_and_eclipse_nights(self, chosen):
         night_splits, _ = chosen
@@ -222,6 +300,11 @@ class TestChoice:
         no_twilight = manifest.assign(eligible_twilight_ldm=False)
         with pytest.raises(split.SplitError, match="without exposures"):
             split.choose_partition(no_twilight, **SMALL)
+        with pytest.raises(split.SplitError, match="unknown method"):
+            split.choose_partition(manifest, method="months", **SMALL)
+        with pytest.raises(split.SplitError, match="from each block"):
+            split.choose_partition(
+                manifest, method="blocks", n_candidates=10, n_validation=6, n_test=5)
 
 
 class TestBalance:
@@ -318,6 +401,8 @@ class TestCommandLine:
             assert record["sha256"] == sha256sum(out / name)
         assert summary["inputs"]["sample_manifest.csv"]["sha256"] == sha256sum(
             dataset / "sample_manifest.csv")
+        assert summary["split_version"] == "loa-paper-splits-v1"
+        assert summary["method"]["name"] == summary["selection"]["method"] == "shuffle"
         assert summary["selection"]["seed"] == 42
         assert summary["selection"]["winning_candidate"] == chosen[1]["winning_candidate"]
         assert summary["method"]["night_counts"] == {"train": 48, "validation": 6, "test": 6}
@@ -328,9 +413,31 @@ class TestCommandLine:
             summary["counts"]["master"][name]["exposures"] for name in split.SPLITS
         ) == len(manifest)
 
-    def test_same_seed_reproduces_the_files_and_another_seed_does_not(self, dataset, tmp_path):
+    def test_blocks_method_writes_a_checked_partition(
+            self, dataset, tmp_path, manifest, chosen_in_blocks):
+        out = tmp_path / "splits"
+        self.run(dataset, out, "--method", "blocks")
+        nights = pd.read_csv(out / "night_splits.csv")
+        assert nights["split"].tolist() == chosen_in_blocks[0]["split"].tolist()
+        role = nights.set_index("NIGHT")["split"]
+        for block in np.array_split(free_nights(manifest), 6):
+            assert (role[block] == "validation").sum() == 1
+            assert (role[block] == "test").sum() == 1
+
+        summary = json.loads((out / "split_summary.json").read_text())
+        assert summary["split_version"] == "loa-paper-splits-v2"
+        assert summary["method"]["name"] == summary["selection"]["method"] == "blocks"
+        assert "array_split" in summary["method"]["candidate"]
+        assert summary["method"]["night_counts"] == {"train": 48, "validation": 6, "test": 6}
+        checks = [c["check"] for c in summary["integrity"]]
+        assert any("every block of consecutive nights" in c for c in checks)
+        assert all(c["passed"] for c in summary["integrity"])
+
+    @pytest.mark.parametrize("method", ["shuffle", "blocks"])
+    def test_same_seed_reproduces_the_files_and_another_seed_does_not(
+            self, dataset, tmp_path, method):
         for name, extra in [("a", []), ("b", []), ("c", ["--seed", "7"])]:
-            self.run(dataset, tmp_path / name, *extra)
+            self.run(dataset, tmp_path / name, "--method", method, *extra)
         for file in ("night_splits.csv", "split_manifest.csv", "balance.csv"):
             assert sha256sum(tmp_path / "a" / file) == sha256sum(tmp_path / "b" / file)
         assert sha256sum(tmp_path / "a" / "night_splits.csv") != sha256sum(
@@ -367,7 +474,7 @@ class TestCommandLine:
         self.run(dataset, out)
         table = pd.read_csv(out / "split_manifest.csv")
         damage(table).to_csv(out / "split_manifest.csv", index=False)
-        arguments = dict(seed=42, train_only=ECLIPSE_NIGHTS, **SMALL)
+        arguments = dict(method="shuffle", seed=42, train_only=ECLIPSE_NIGHTS, **SMALL)
         with pytest.raises(split.SplitError, match=message):
             split.verify_partition(out, split.read_table(dataset / "sample_manifest.csv"),
                                    arguments)
@@ -378,7 +485,27 @@ class TestCommandLine:
         nights = pd.read_csv(out / "night_splits.csv")
         nights.loc[nights["NIGHT"] == ECLIPSE_NIGHTS[0], "split"] = "test"
         nights.to_csv(out / "night_splits.csv", index=False)
-        arguments = dict(seed=42, train_only=ECLIPSE_NIGHTS, **SMALL)
+        arguments = dict(method="shuffle", seed=42, train_only=ECLIPSE_NIGHTS, **SMALL)
         with pytest.raises(split.SplitError):
+            split.verify_partition(out, split.read_table(dataset / "sample_manifest.csv"),
+                                   arguments)
+
+    def test_checks_catch_a_block_without_a_validation_night(self, dataset, tmp_path, manifest):
+        out = tmp_path / "splits"
+        self.run(dataset, out, "--method", "blocks")
+        nights = pd.read_csv(out / "night_splits.csv")
+        role = nights.set_index("NIGHT")["split"]
+        first, second = np.array_split(free_nights(manifest), 6)[:2]
+        # Move the validation night of the first block into the second block,
+        # in both files, so that only the block structure is wrong.
+        moved = role[first][role[first] == "validation"].index[0]
+        target = role[second][role[second] == "train"].index[0]
+        role[moved], role[target] = "train", "validation"
+        role.reset_index().to_csv(out / "night_splits.csv", index=False)
+        table = pd.read_csv(out / "split_manifest.csv")
+        table.assign(split=table["NIGHT"].map(role)).to_csv(
+            out / "split_manifest.csv", index=False)
+        arguments = dict(method="blocks", seed=42, train_only=ECLIPSE_NIGHTS, **SMALL)
+        with pytest.raises(split.SplitError, match="every block of consecutive nights"):
             split.verify_partition(out, split.read_table(dataset / "sample_manifest.csv"),
                                    arguments)

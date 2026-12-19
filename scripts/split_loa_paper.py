@@ -7,9 +7,9 @@ its night, so all models share one partition; the sample of a model in a
 partition is its eligibility flag within that partition.
 
 Usage:
-    python scripts/split_loa_paper.py \
+    python scripts/split_loa_paper.py --method blocks \
         --dataset-dir training_data/loa_paper_v1 \
-        --output-dir training_data/loa_paper_splits_v1
+        --output-dir training_data/loa_paper_splits_v2
 
 Outputs:
     night_splits.csv     NIGHT, split
@@ -21,11 +21,22 @@ Outputs:
 Method:
     1. The nights in ``TRAIN_ONLY_NIGHTS`` (the two lunar eclipses) are
        assigned to train.
-    2. ``N_CANDIDATES`` candidate partitions are drawn with
-       ``numpy.random.default_rng(seed)``. Candidate k is the k-th successive
-       ``rng.permutation`` of the remaining nights in ascending order: its
-       first ``N_VALIDATION_NIGHTS`` nights are validation, the next
-       ``N_TEST_NIGHTS`` are test and the rest are train.
+    2. ``N_CANDIDATES`` candidate partitions of the remaining nights, taken
+       in ascending order, are drawn from one
+       ``numpy.random.default_rng(seed)``:
+
+       ``--method blocks`` (partition v2)
+           The nights are cut into ``N_VALIDATION_NIGHTS`` consecutive blocks
+           with ``numpy.array_split``. For each candidate in turn and each
+           block in turn, ``rng.choice(block, size=2, replace=False)`` draws
+           two nights: the first is validation, the second is test. Held-out
+           nights are therefore spread evenly through the survey.
+       ``--method shuffle`` (partition v1, the default)
+           Candidate k is the k-th successive ``rng.permutation`` of the
+           nights: its first ``N_VALIDATION_NIGHTS`` nights are validation,
+           the next ``N_TEST_NIGHTS`` are test.
+
+       All other nights are train.
     3. For each candidate, f(p, s) is the fraction of the exposures of
        population p that fall in partition s, for the five populations
        returned by ``objective_populations``. The candidate with the smallest
@@ -55,7 +66,26 @@ import pandas as pd
 
 from desisky.data import sha256sum
 
-SPLIT_VERSION = "loa-paper-splits-v1"
+# How the candidate partitions are drawn, and the partition each method made.
+METHODS = {
+    "shuffle": {
+        "version": "loa-paper-splits-v1",
+        "candidate": (
+            "the k-th successive rng.permutation of the free nights in "
+            "ascending order: first validation, then test, the rest train"
+        ),
+    },
+    "blocks": {
+        "version": "loa-paper-splits-v2",
+        "candidate": (
+            "the free nights in ascending order are cut into consecutive "
+            "blocks with numpy.array_split, one block per validation night; "
+            "for each candidate in turn and each block in turn, "
+            "rng.choice(block, size=2, replace=False) gives the validation "
+            "night and then the test night; the rest are train"
+        ),
+    },
+}
 SPLITS = ("train", "validation", "test")
 TARGET_FRACTIONS = (0.8, 0.1, 0.1)
 N_VALIDATION_NIGHTS = 77
@@ -132,19 +162,54 @@ def reported_populations(manifest):
 # Candidate partitions
 # -------------------------
 
-def candidate_permutations(n_nights, n_candidates, seed):
-    """Successive permutations of ``range(n_nights)``, one row per candidate."""
-    rng = np.random.default_rng(seed)
-    return np.stack([rng.permutation(n_nights) for _ in range(n_candidates)])
+def shuffle_candidates(n_nights, n_candidates, n_validation, n_test, rng):
+    """Candidates of the ``shuffle`` method.
+
+    Candidate k is the k-th successive ``rng.permutation(n_nights)``: its
+    first ``n_validation`` nights are validation and the next ``n_test`` test.
+
+    Returns
+    -------
+    validation, test : np.ndarray
+        Positions of the held-out nights, one row per candidate.
+    """
+    order = np.stack([rng.permutation(n_nights) for _ in range(n_candidates)])
+    return order[:, :n_validation], order[:, n_validation:n_validation + n_test]
 
 
-def partition_fractions(order, night_counts, total, n_validation, n_test):
+def night_blocks(n_nights, n_blocks):
+    """Positions of the nights in each of ``n_blocks`` consecutive blocks."""
+    return np.array_split(np.arange(n_nights), n_blocks)
+
+
+def block_candidates(n_nights, n_candidates, n_blocks, rng):
+    """Candidates of the ``blocks`` method.
+
+    For each candidate in turn and each block of ``night_blocks`` in turn,
+    two different nights are drawn with
+    ``rng.choice(block, size=2, replace=False)``: the first is validation,
+    the second test.
+
+    Returns
+    -------
+    validation, test : np.ndarray, shape (n_candidates, n_blocks)
+        Positions of the held-out nights; column b lies in block b.
+    """
+    blocks = night_blocks(n_nights, n_blocks)
+    drawn = np.array([
+        [rng.choice(block, size=2, replace=False) for block in blocks]
+        for _ in range(n_candidates)
+    ])
+    return drawn[:, :, 0], drawn[:, :, 1]
+
+
+def partition_fractions(validation, test, night_counts, total):
     """Exposure fractions of every candidate.
 
     Parameters
     ----------
-    order : np.ndarray, shape (n_candidates, n_free_nights)
-        Each row lists the free nights, by position, in candidate order.
+    validation, test : np.ndarray, shape (n_candidates, n_held_out_nights)
+        Positions of the validation and test nights among the free nights.
     night_counts : np.ndarray, shape (n_free_nights, n_populations)
         Exposures of each population on each free night.
     total : np.ndarray, shape (n_populations,)
@@ -155,10 +220,10 @@ def partition_fractions(order, night_counts, total, n_validation, n_test):
     np.ndarray, shape (n_candidates, n_populations, 3)
         Fractions in train, validation and test.
     """
-    validation = night_counts[order[:, :n_validation]].sum(axis=1)
-    test = night_counts[order[:, n_validation:n_validation + n_test]].sum(axis=1)
-    train = total - validation - test
-    return np.stack([train, validation, test], axis=2) / total[None, :, None]
+    in_validation = night_counts[validation].sum(axis=1)
+    in_test = night_counts[test].sum(axis=1)
+    in_train = total - in_validation - in_test
+    return np.stack([in_train, in_validation, in_test], axis=2) / total[None, :, None]
 
 
 def objective(fractions, targets=TARGET_FRACTIONS):
@@ -166,10 +231,14 @@ def objective(fractions, targets=TARGET_FRACTIONS):
     return ((fractions - np.asarray(targets)) ** 2).sum(axis=(1, 2))
 
 
-def choose_partition(manifest, seed=DEFAULT_SEED, n_candidates=N_CANDIDATES,
-                     n_validation=N_VALIDATION_NIGHTS, n_test=N_TEST_NIGHTS,
-                     train_only=TRAIN_ONLY_NIGHTS):
+def choose_partition(manifest, method="shuffle", seed=DEFAULT_SEED,
+                     n_candidates=N_CANDIDATES, n_validation=N_VALIDATION_NIGHTS,
+                     n_test=N_TEST_NIGHTS, train_only=TRAIN_ONLY_NIGHTS):
     """Draw the candidates and return the one with the smallest objective.
+
+    ``method`` is ``"shuffle"`` or ``"blocks"``; see the module docstring.
+    With ``"blocks"`` there is one block per validation night, so
+    ``n_validation`` and ``n_test`` must be equal.
 
     Returns
     -------
@@ -202,21 +271,37 @@ def choose_partition(manifest, seed=DEFAULT_SEED, n_candidates=N_CANDIDATES,
     total = counts.sum(axis=0)
     free_counts = counts[np.isin(nights, free)]
 
-    order = candidate_permutations(len(free), n_candidates, seed)
-    fractions = partition_fractions(order, free_counts, total, n_validation, n_test)
+    rng = np.random.default_rng(seed)
+    if method == "shuffle":
+        validation, test = shuffle_candidates(
+            len(free), n_candidates, n_validation, n_test, rng)
+    elif method == "blocks":
+        if n_validation != n_test:
+            raise SplitError(
+                "the blocks method takes one validation and one test night "
+                f"from each block; got {n_validation} and {n_test} nights"
+            )
+        validation, test = block_candidates(len(free), n_candidates, n_validation, rng)
+    else:
+        raise SplitError(f"unknown method {method!r}; choose from {list(METHODS)}")
+    fractions = partition_fractions(validation, test, free_counts, total)
     values = objective(fractions)
     winner = int(np.argmin(values))   # the first, if several are equal
 
     split = pd.Series("train", index=nights)
-    split.loc[free[order[winner, :n_validation]]] = "validation"
-    split.loc[free[order[winner, n_validation:n_validation + n_test]]] = "test"
+    split.loc[free[validation[winner]]] = "validation"
+    split.loc[free[test[winner]]] = "test"
     night_splits = pd.DataFrame({"NIGHT": nights, "split": split.to_numpy()})
 
     selection = {
+        "method": method,
         "seed": int(seed),
         "candidates": int(n_candidates),
         "winning_candidate": winner,
         "objective": float(values[winner]),
+        # Root mean square of f(p, s) - t_s over populations and splits.
+        "rms_deviation_percentage_points": float(
+            100 * np.sqrt(values[winner] / fractions[winner].size)),
         "candidates_with_the_same_objective": int((values == values[winner]).sum()),
         "objective_over_all_candidates": {
             "minimum": float(values.min()),
@@ -447,6 +532,17 @@ def verify_partition(out_dir, manifest, selection_arguments):
             f"{flag}: no test exposure or night is in InfoVAE train or validation",
         )
 
+    if selection_arguments["method"] == "blocks":
+        free = nights[~nights["NIGHT"].isin(selection_arguments["train_only"])]
+        role = free.sort_values("NIGHT")["split"].to_numpy()
+        blocks = night_blocks(len(role), selection_arguments["n_validation"])
+        require(
+            all((role[block] == "validation").sum() == 1
+                and (role[block] == "test").sum() == 1 for block in blocks),
+            "every block of consecutive nights has exactly one validation "
+            "and one test night",
+        )
+
     again, _ = choose_partition(manifest, **selection_arguments)
     require(
         again["NIGHT"].tolist() == nights["NIGHT"].tolist()
@@ -508,6 +604,12 @@ def parse_args(argv=None):
     parser.add_argument("--output-dir", type=Path, required=True,
                         help="Directory to create. Must not already hold a "
                              "partition")
+    parser.add_argument("--method", choices=list(METHODS), default="shuffle",
+                        help="How candidate partitions are drawn: 'blocks' "
+                             "takes one validation and one test night from "
+                             "every block of consecutive nights (partition "
+                             "v2); 'shuffle' takes them from anywhere in the "
+                             "survey (partition v1)")
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED,
                         help="Seed of numpy.random.default_rng")
     return parser.parse_args(argv)
@@ -539,9 +641,9 @@ def main(argv=None):
     if len(manifest) != sizes["exposures"] or sizes != EXPECTED:
         raise SplitError(f"the manifest has {len(manifest)} rows, {sizes}; expected {EXPECTED}")
     print(f"Partitioning {sizes['exposures']:,} exposures on {sizes['nights']} nights "
-          f"(seed {args.seed}, {N_CANDIDATES:,} candidates)")
+          f"(method {args.method}, seed {args.seed}, {N_CANDIDATES:,} candidates)")
 
-    arguments = {"seed": args.seed, "n_candidates": N_CANDIDATES,
+    arguments = {"method": args.method, "seed": args.seed, "n_candidates": N_CANDIDATES,
                  "n_validation": N_VALIDATION_NIGHTS, "n_test": N_TEST_NIGHTS,
                  "train_only": TRAIN_ONLY_NIGHTS}
     night_splits, selection = choose_partition(manifest, **arguments)
@@ -567,7 +669,7 @@ def main(argv=None):
 
     counts = count_by_split(split_manifest)
     summary = {
-        "split_version": SPLIT_VERSION,
+        "split_version": METHODS[args.method]["version"],
         "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "command": command,
         "working_directory": str(Path.cwd()),
@@ -580,12 +682,10 @@ def main(argv=None):
             for name in outputs
         },
         "method": {
+            "name": args.method,
             "unit": "observing night; every exposure takes the split of its night",
-            "generator": "numpy.random.default_rng(seed)",
-            "candidate": (
-                "the k-th successive rng.permutation of the free nights in "
-                "ascending order: first validation, then test, the rest train"
-            ),
+            "generator": "numpy.random.default_rng(seed), created once",
+            "candidate": METHODS[args.method]["candidate"],
             "night_counts": {
                 "train": int((night_splits["split"] == "train").sum()),
                 "validation": N_VALIDATION_NIGHTS, "test": N_TEST_NIGHTS,
