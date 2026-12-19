@@ -156,12 +156,13 @@ class TestWeightedLoss:
         weights = jnp.concatenate([jnp.ones(n), jnp.zeros(6)])
         total, aux = vae_loss_infovae(model, batch, key, weights=weights, **LOSS)
 
-        out = model(batch, key)
+        key_model, key_prior = jax.random.split(key)
+        out = model(batch, key_model)
         logvar = jnp.clip(out["logvar"], -10.0, 10.0)
         recon = jnp.mean(optax.l2_loss(out["output"][:n], batch[:n]))
         kl = -0.5 * jnp.mean(
             1 + logvar[:n] - jnp.square(out["mean"][:n]) - jnp.exp(logvar[:n]))
-        prior = jax.random.normal(key, shape=out["latent"].shape)
+        prior = jax.random.normal(key_prior, shape=out["latent"].shape)
         mmd = mmd_rbf_biased(
             jnp.clip(out["latent"], -10.0, 10.0)[:n], prior[:n], sigma=LOSS["kernel_sigma"])
         expected = recon + LOSS["beta"] * kl + (LOSS["lam"] - LOSS["beta"]) * mmd

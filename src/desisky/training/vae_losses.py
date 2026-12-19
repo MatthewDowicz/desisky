@@ -178,7 +178,8 @@ def vae_loss_infovae(
     x : jnp.ndarray
         Batch of input spectra. Shape: (batch_size, in_channels).
     key : jax.random.PRNGKey
-        Random key for sampling latent vectors.
+        Random key. It is split in two: one key for the reparameterization
+        noise of the model, one for the prior samples of the MMD term.
     beta : float, default 1.0
         Weight for KL divergence term (corresponds to 1-α in InfoVAE paper).
         Lower values relax the constraint on matching the prior.
@@ -235,8 +236,14 @@ def vae_loss_infovae(
     if kernel_sigma is None or kernel_sigma == "auto":
         kernel_sigma = default_kernel_sigma(model.latent_dim)
 
+    # The reparameterization noise and the prior samples of the MMD term must
+    # be independent draws. The model draws its noise with the shape of the
+    # latent, so one key used for both would give the prior samples the exact
+    # values of the noise.
+    key_model, key_prior = jax.random.split(key)
+
     # Forward pass through VAE
-    out = model(x, key)
+    out = model(x, key_model)
 
     if weights is not None:
         weights = weights / jnp.sum(weights)
@@ -269,8 +276,8 @@ def vae_loss_infovae(
     # Large z values (>20) cause RBF kernel computation to explode
     z = jnp.clip(z, -10.0, 10.0)
 
-    # Sample from prior with same shape
-    z_prior = jax.random.normal(key, shape=z.shape)
+    # Sample from prior with same shape, independently of the model's noise
+    z_prior = jax.random.normal(key_prior, shape=z.shape)
 
     mmd_loss = mmd_rbf_biased(
         z, z_prior, sigma=kernel_sigma, x_weights=weights, y_weights=weights,

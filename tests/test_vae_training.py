@@ -234,6 +234,53 @@ class TestVAELoss:
 
         assert jnp.isfinite(loss)
 
+    def test_prior_samples_are_independent_of_the_model_noise(self):
+        """The MMD prior samples must not be the reparameterization noise.
+
+        The stand-in model has a posterior equal to the prior, so its latent
+        is the noise it draws. If the loss drew the prior samples with the
+        key it gives the model, they would equal the latent and the MMD
+        would be exactly zero. Independent draws give the finite-sample value
+        of the biased estimate, about 2/n.
+        """
+        class PriorPosterior(eqx.Module):
+            latent_dim: int = 8
+
+            def __call__(self, x, key):
+                shape = (x.shape[0], self.latent_dim)
+                return {"mean": jnp.zeros(shape), "logvar": jnp.zeros(shape),
+                        "latent": jr.normal(key, shape), "output": x}
+
+        n, beta, lam = 64, 1e-3, 4.0
+        batch = jnp.zeros((n, 20))
+        for seed in range(5):
+            for weights in (None, jnp.ones(n)):
+                _, aux = vae_loss_infovae(PriorPosterior(), batch, jr.PRNGKey(seed),
+                                          beta=beta, lam=lam, weights=weights)
+                mmd = float(aux["mmd_weighted"]) / (lam - beta)
+                assert 0.5 * 2 / n < mmd < 2 * 2 / n
+
+    def test_key_is_split_between_model_and_prior(self, small_vae, mock_spectra):
+        """One half of the key goes to the model, the other to the prior draw."""
+        batch = jnp.array(mock_spectra[:32])
+        key = jr.PRNGKey(7)
+        beta, lam = 1e-3, 4.0
+
+        _, aux = vae_loss_infovae(small_vae, batch, key, beta=beta, lam=lam)
+
+        key_model, key_prior = jr.split(key)
+        out = small_vae(batch, key_model)
+        z_prior = jr.normal(key_prior, out["latent"].shape)
+        noise = (out["latent"] - out["mean"]) / jnp.exp(0.5 * out["logvar"])
+        assert not np.allclose(noise, z_prior, atol=1e-3)
+
+        sigma = default_kernel_sigma(small_vae.latent_dim)
+        expected_mmd = (lam - beta) * mmd_rbf_biased(
+            jnp.clip(out["latent"], -10.0, 10.0), z_prior, sigma=sigma)
+        expected_recon = jnp.mean(0.5 * jnp.square(out["output"] - batch))
+        assert float(aux["mmd_weighted"]) == pytest.approx(float(expected_mmd), rel=1e-5)
+        assert float(aux["recon"]) == pytest.approx(float(expected_recon), rel=1e-5)
+
 
 # ---------- Config Tests ----------
 
