@@ -11,6 +11,10 @@ ended up paired with another exposure's spectrum. These tests pin the row
 order, index and values of the enriched metadata, and follow a synthetic
 paired metadata/flux dataset through each loader that enriches and filters.
 
+The solar table can list a timestamp more than once. A further set of tests
+pins the rule that reduces such timestamps to one value, so that the result
+does not depend on the order of the table's rows.
+
 Everything here is synthetic: no network access and no DR1 VAC are needed.
 """
 
@@ -416,6 +420,155 @@ class TestAttachSolarFluxRowOrder:
 
         assert list(result.columns) == ["MJD", "SOLFLUX"]
         assert_rows_untouched(result, metadata, solar)
+
+
+# ---------------------------------------------------------------------------
+# Duplicate solar timestamps
+# ---------------------------------------------------------------------------
+
+def make_duplicated_solar_table():
+    """A daily table with repeated timestamps, and the table it should reduce to.
+
+    Day 12 is the measurement matched by night 20210601, day 13 by 20210602,
+    and so on (see :func:`make_solar_table`).
+
+    * day 12: the same value three times
+    * day 13: two different values
+    * day 14: three different values
+    * day 15: one value twice and a different value once
+    """
+    base = make_solar_table()
+    time, flux = base["datetime"], base["fluxobsflux"]
+    extra = pd.DataFrame({
+        "datetime": [time[12], time[12], time[13], time[14], time[14],
+                     time[15], time[15]],
+        "fluxobsflux": [flux[12], flux[12], flux[13] + 2.0, flux[14] + 1.0,
+                        flux[14] + 5.0, flux[15], flux[15] + 2.0],
+    })
+    duplicated = pd.concat([base, extra], ignore_index=True)
+
+    resolved = base.copy()
+    resolved.loc[13, "fluxobsflux"] += 1.0   # mean of v and v + 2
+    resolved.loc[14, "fluxobsflux"] += 1.0   # median of v, v + 1, v + 5
+    resolved.loc[15, "fluxobsflux"] += 1.0   # median of the distinct v and v + 2
+    return duplicated, resolved
+
+
+class TestDuplicateSolarTimestamps:
+    """A timestamp listed more than once yields one value, in any row order."""
+
+    @pytest.mark.parametrize("order", ["original", "reversed", "shuffled-1",
+                                       "shuffled-2", "sorted-by-value"])
+    def test_result_does_not_depend_on_table_order(self, order):
+        """Original, reversed and shuffled solar tables give the same SOLFLUX."""
+        duplicated, resolved = make_duplicated_solar_table()
+        if order == "reversed":
+            duplicated = duplicated.iloc[::-1]
+        elif order.startswith("shuffled"):
+            seed = int(order[-1])
+            perm = np.random.default_rng(seed).permutation(len(duplicated))
+            duplicated = duplicated.iloc[perm]
+        elif order == "sorted-by-value":
+            duplicated = duplicated.sort_values("fluxobsflux", ascending=False)
+        metadata = make_observations().iloc[::-1].reset_index(drop=True)
+
+        result = attach_solar_flux(metadata, duplicated, verbose=False)
+
+        assert_rows_untouched(result, metadata, resolved)
+        assert result["SOLFLUX"].notna().all()
+
+    def test_identical_duplicates_count_once(self, solar):
+        """Repeating a row of the solar table changes nothing."""
+        metadata = make_observations()
+        repeated = pd.concat([solar, solar.iloc[10:20], solar.iloc[12:14]])
+
+        result = attach_solar_flux(metadata, repeated, verbose=False)
+
+        pd.testing.assert_frame_equal(
+            result, attach_solar_flux(metadata, solar, verbose=False)
+        )
+
+    def test_conflicting_values_use_median_of_distinct_values(self):
+        """Two values give their mean; a repeated value is not counted twice."""
+        when = pd.to_datetime(["2021-06-01 20:00"] * 3 + ["2021-06-02 20:00"] * 3)
+        solar = pd.DataFrame({
+            "datetime": when,
+            "fluxobsflux": [70.0, 70.0, 72.0, 80.0, 81.0, 90.0],
+        })
+        metadata = pd.DataFrame({
+            "MJD": [night_to_mjd(20210601, 3.0), night_to_mjd(20210602, 3.0)],
+        })
+
+        result = attach_solar_flux(metadata, solar, verbose=False)
+
+        assert result["SOLFLUX"].tolist() == [71.0, 81.0]
+
+    def test_priority_column_selects_authoritative_measurement(self):
+        """With a priority column, the highest-ranked measurements decide."""
+        when = pd.to_datetime(
+            ["2021-06-01 20:00"] * 3 + ["2021-06-02 20:00"] * 3
+            + ["2021-06-03 20:00"] * 2
+        )
+        solar = pd.DataFrame({
+            "datetime": when,
+            "fluxobsflux": [70.0, 72.0, 90.0, 80.0, 84.0, 99.0, 60.0, 64.0],
+            "rank": [1, 1, 2, 3, 3, np.nan, 1, 1],
+        })
+        metadata = pd.DataFrame({"MJD": [
+            night_to_mjd(20210601, 3.0),   # one top-ranked value: 90
+            night_to_mjd(20210602, 3.0),   # two top-ranked values: mean 82
+            night_to_mjd(20210603, 3.0),   # equal ranks: mean 62
+        ]})
+
+        ranked = attach_solar_flux(
+            metadata, solar, solar_priority_col="rank", verbose=False
+        )
+        unranked = attach_solar_flux(metadata, solar, verbose=False)
+        reordered = attach_solar_flux(
+            metadata, solar.iloc[::-1], solar_priority_col="rank", verbose=False
+        )
+
+        assert ranked["SOLFLUX"].tolist() == [90.0, 82.0, 62.0]
+        assert unranked["SOLFLUX"].tolist() == [72.0, 84.0, 62.0]
+        pd.testing.assert_frame_equal(ranked, reordered)
+        assert list(ranked.columns) == ["MJD", "SOLFLUX"]
+
+    def test_non_finite_values_are_ignored_at_conflicts(self):
+        """Infinite and missing values do not enter the median."""
+        when = pd.to_datetime(["2021-06-01 20:00"] * 4 + ["2021-06-02 20:00"] * 2)
+        solar = pd.DataFrame({
+            "datetime": when,
+            "fluxobsflux": [70.0, np.inf, 72.0, np.nan, np.nan, 80.0],
+        })
+        metadata = pd.DataFrame({
+            "MJD": [night_to_mjd(20210601, 3.0), night_to_mjd(20210602, 3.0)],
+        })
+
+        result = attach_solar_flux(metadata, solar, verbose=False)
+
+        assert result["SOLFLUX"].tolist() == [71.0, 80.0]
+
+    def test_solar_table_with_duplicates_is_not_modified(self):
+        """Resolving duplicates works on a copy of the caller's table."""
+        duplicated, resolved = make_duplicated_solar_table()
+        duplicated = duplicated.iloc[::-1]
+        before = duplicated.copy(deep=True)
+        metadata = make_observations()
+
+        result = attach_solar_flux(metadata, duplicated, verbose=False)
+
+        pd.testing.assert_frame_equal(duplicated, before)
+        assert_rows_untouched(result, metadata, resolved)
+
+    def test_integer_values_stay_integer_without_conflicts(self, solar):
+        """A table of whole numbers with no conflict keeps its dtype."""
+        whole = solar.assign(fluxobsflux=np.arange(100, 100 + len(solar)))
+        metadata = make_observations()
+
+        result = attach_solar_flux(metadata, whole, verbose=False)
+
+        assert result["SOLFLUX"].dtype.kind == "i"
+        assert_rows_untouched(result, metadata, whole)
 
 
 # ---------------------------------------------------------------------------
