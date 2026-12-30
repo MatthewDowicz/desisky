@@ -458,8 +458,9 @@ class LatentDiffusionSampler:
         Sigma schedule spacing parameter.
     latent_channels : int
         Number of latent channels (typically 1).
-    latent_dim : int
-        Latent dimension (typically 8).
+    latent_dim : int, optional
+        Latent dimension. Defaults to the decoder's latent dimension, or 8
+        for a decoder that does not expose one.
     ldm_path : str or Path, optional
         Custom checkpoint path for the LDM (string mode only). Passed
         to ``load_model(kind, path=ldm_path)``.
@@ -501,7 +502,7 @@ class LatentDiffusionSampler:
         sigma_max: float = EDM_SIGMA_MAX,
         rho: float = 7.0,
         latent_channels: int = 1,
-        latent_dim: int = 8,
+        latent_dim: Optional[int] = None,
         ldm_path: Optional[Union[str, Path]] = None,
         vae_path: Optional[Union[str, Path]] = None,
     ):
@@ -519,6 +520,8 @@ class LatentDiffusionSampler:
 
         if vae_model is None:
             vae_model, _ = load_model("vae", path=vae_path)
+        if latent_dim is None:
+            latent_dim = getattr(vae_model, "latent_dim", 8)
 
         if sigma_data is None:
             raise ValueError(
