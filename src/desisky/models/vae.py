@@ -12,12 +12,16 @@ The VAE is typically used as part of the Latent Diffusion Model (LDM) pipeline,
 but can also be used standalone for the above tasks.
 """
 
-from typing import Any, Optional, Dict
+from typing import Any, Optional, Dict, Sequence
 import jax
 import jax.numpy as jnp
 import equinox as eqx
 
 from desisky.io.model_io import register_model, ModelSpec
+
+DEFAULT_HIDDEN_DIMS = (1000, 800, 600, 500, 300)
+DEFAULT_MEAN_HEAD_ACTIVATION = "relu"
+MEAN_HEAD_ACTIVATIONS = {"relu": jax.nn.relu, "leaky_relu": jax.nn.leaky_relu}
 
 
 def _forward_sequential(seq: eqx.nn.Sequential, x: jnp.ndarray) -> jnp.ndarray:
@@ -54,6 +58,10 @@ class SkyVAE(eqx.Module):
         Number of wavelength bins in input spectrum
     latent_dim : int
         Dimensionality of the latent space
+    hidden_dims : tuple of int
+        Encoder widths, mirrored in the decoder
+    mean_head_activation : str
+        Activation between the two posterior-mean projections
     common_fc : eqx.nn.Sequential
         Shared encoder layers before mean/logvar split
     mean_fc : eqx.nn.Sequential
@@ -96,6 +104,8 @@ class SkyVAE(eqx.Module):
 
     in_channels: int
     latent_dim: int
+    hidden_dims: tuple[int, ...] = eqx.field(static=True)
+    mean_head_activation: str = eqx.field(static=True)
     common_fc: eqx.nn.Sequential
     mean_fc: eqx.nn.Sequential
     log_var_fc: eqx.nn.Sequential
@@ -105,7 +115,10 @@ class SkyVAE(eqx.Module):
         self,
         in_channels: int,
         latent_dim: int,
-        key: Optional[Any] = None
+        key: Optional[Any] = None,
+        *,
+        hidden_dims: Sequence[int] = DEFAULT_HIDDEN_DIMS,
+        mean_head_activation: str = DEFAULT_MEAN_HEAD_ACTIVATION,
     ):
         """
         Initialize the VAE.
@@ -118,7 +131,21 @@ class SkyVAE(eqx.Module):
             Dimensionality of latent space (e.g., 8)
         key : jax.random.PRNGKey, optional
             Random key for initialization. If None, uses PRNGKey(0)
+        hidden_dims : sequence of int, optional
+            Widths of the five encoder layers before the latent projection
+        mean_head_activation : {"relu", "leaky_relu"}, optional
+            Activation between the two posterior-mean projections
         """
+        self.hidden_dims = tuple(hidden_dims)
+        if len(self.hidden_dims) != 5 or any(
+            not isinstance(width, int) or width <= 0 for width in self.hidden_dims
+        ):
+            raise ValueError("hidden_dims must contain five positive integers")
+        if mean_head_activation not in MEAN_HEAD_ACTIVATIONS:
+            raise ValueError(f"Unknown mean-head activation: {mean_head_activation!r}")
+        self.mean_head_activation = mean_head_activation
+        h1, h2, h3, h4, h5 = self.hidden_dims
+
         if key is None:
             key = jax.random.PRNGKey(0)
 
@@ -129,23 +156,23 @@ class SkyVAE(eqx.Module):
 
         # Encoder: spectrum → latent representation
         self.common_fc = eqx.nn.Sequential([
-            eqx.nn.Linear(in_channels, 1000, key=keys[0]),
+            eqx.nn.Linear(in_channels, h1, key=keys[0]),
             eqx.nn.Lambda(jax.nn.relu),
-            eqx.nn.Linear(1000, 800, key=keys[1]),
+            eqx.nn.Linear(h1, h2, key=keys[1]),
             eqx.nn.Lambda(jax.nn.relu),
-            eqx.nn.Linear(800, 600, key=keys[2]),
+            eqx.nn.Linear(h2, h3, key=keys[2]),
             eqx.nn.Lambda(jax.nn.relu),
-            eqx.nn.Linear(600, 500, key=keys[3]),
+            eqx.nn.Linear(h3, h4, key=keys[3]),
             eqx.nn.Lambda(jax.nn.relu),
-            eqx.nn.Linear(500, 300, key=keys[4]),
+            eqx.nn.Linear(h4, h5, key=keys[4]),
             eqx.nn.Lambda(jax.nn.relu),
-            eqx.nn.Linear(300, self.latent_dim, key=keys[5])
+            eqx.nn.Linear(h5, self.latent_dim, key=keys[5])
         ])
 
         # Mean and log-variance heads
         self.mean_fc = eqx.nn.Sequential([
             eqx.nn.Linear(self.latent_dim, self.latent_dim, key=keys[6]),
-            eqx.nn.Lambda(jax.nn.relu),
+            eqx.nn.Lambda(MEAN_HEAD_ACTIVATIONS[mean_head_activation]),
             eqx.nn.Linear(self.latent_dim, self.latent_dim, key=keys[7])
         ])
 
@@ -157,17 +184,17 @@ class SkyVAE(eqx.Module):
 
         # Decoder: latent → reconstructed spectrum
         self.decoder_fcs = eqx.nn.Sequential([
-            eqx.nn.Linear(self.latent_dim, 300, key=keys[10]),
+            eqx.nn.Linear(self.latent_dim, h5, key=keys[10]),
             eqx.nn.Lambda(jax.nn.relu),
-            eqx.nn.Linear(300, 500, key=keys[11]),
+            eqx.nn.Linear(h5, h4, key=keys[11]),
             eqx.nn.Lambda(jax.nn.relu),
-            eqx.nn.Linear(500, 600, key=keys[12]),
+            eqx.nn.Linear(h4, h3, key=keys[12]),
             eqx.nn.Lambda(jax.nn.relu),
-            eqx.nn.Linear(600, 800, key=keys[13]),
+            eqx.nn.Linear(h3, h2, key=keys[13]),
             eqx.nn.Lambda(jax.nn.relu),
-            eqx.nn.Linear(800, 1000, key=keys[14]),
+            eqx.nn.Linear(h2, h1, key=keys[14]),
             eqx.nn.Lambda(jax.nn.relu),
-            eqx.nn.Linear(1000, in_channels, key=keys[15])
+            eqx.nn.Linear(h1, in_channels, key=keys[15])
         ])
 
     def __call__(self, x: jnp.ndarray, key: jax.random.PRNGKey) -> Dict[str, jnp.ndarray]:
@@ -292,6 +319,8 @@ def make_SkyVAE(
     *,
     in_channels: int,
     latent_dim: int,
+    hidden_dims: Sequence[int] = DEFAULT_HIDDEN_DIMS,
+    mean_head_activation: str = DEFAULT_MEAN_HEAD_ACTIVATION,
     key: Optional[Any] = None
 ) -> SkyVAE:
     """
@@ -305,6 +334,10 @@ def make_SkyVAE(
         Number of wavelength bins in input spectrum
     latent_dim : int
         Dimensionality of latent space
+    hidden_dims : sequence of int, optional
+        Widths of the five encoder layers before the latent projection
+    mean_head_activation : {"relu", "leaky_relu"}, optional
+        Activation between the two posterior-mean projections
     key : jax.random.PRNGKey, optional
         Random key for initialization. If None, uses PRNGKey(0)
 
@@ -318,6 +351,8 @@ def make_SkyVAE(
     return SkyVAE(
         in_channels=in_channels,
         latent_dim=latent_dim,
+        hidden_dims=hidden_dims,
+        mean_head_activation=mean_head_activation,
         key=key
     )
 

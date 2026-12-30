@@ -36,7 +36,9 @@ import jax.numpy as jnp
 import numpy as np
 import torch
 
-from desisky.models.vae import make_SkyVAE
+from desisky.models.vae import (
+    DEFAULT_HIDDEN_DIMS, DEFAULT_MEAN_HEAD_ACTIVATION, MEAN_HEAD_ACTIVATIONS, make_SkyVAE,
+)
 from desisky.training import (
     VAETrainer,
     VAETrainingConfig,
@@ -146,6 +148,11 @@ def parse_args():
     parser.add_argument("--validate-every", type=int, default=1)
     # InfoVAE hyperparameters
     parser.add_argument("--latent-dim", type=int, default=8)
+    parser.add_argument("--hidden-dims", type=int, nargs=5, default=DEFAULT_HIDDEN_DIMS,
+                        help="Widths of the five encoder layers, mirrored in the decoder")
+    parser.add_argument("--mean-head-activation", choices=MEAN_HEAD_ACTIVATIONS,
+                        default=DEFAULT_MEAN_HEAD_ACTIVATION,
+                        help="Activation between the posterior-mean projections")
     parser.add_argument("--beta", type=float, default=1e-3, help="KL weight")
     parser.add_argument("--lam", type=float, default=4.0, help="Total regularization weight")
     parser.add_argument("--kernel-sigma", type=str, default="auto",
@@ -310,9 +317,12 @@ def main():
     model = make_SkyVAE(
         in_channels=flux.shape[1],
         latent_dim=args.latent_dim,
+        hidden_dims=args.hidden_dims,
+        mean_head_activation=args.mean_head_activation,
         key=jr.PRNGKey(args.seed),
     )
-    print(f"  Architecture: in_channels={flux.shape[1]}, latent_dim={args.latent_dim}")
+    print(f"  Architecture: in_channels={flux.shape[1]}, latent_dim={args.latent_dim}, "
+          f"hidden_dims={model.hidden_dims}, mean_head_activation={model.mean_head_activation}")
 
     # [5/5] Configure & Train
     print("\n[5/5] Training...")

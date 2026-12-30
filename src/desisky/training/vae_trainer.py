@@ -21,6 +21,7 @@ from torch.utils.data import DataLoader
 
 from .vae_losses import vae_loss_infovae, default_kernel_sigma
 from desisky.io import save as save_model
+from desisky.models.vae import DEFAULT_HIDDEN_DIMS, DEFAULT_MEAN_HEAD_ACTIVATION
 
 try:
     from tqdm.auto import tqdm
@@ -640,14 +641,21 @@ class VAETrainer:
         Returns
         -------
         arch : dict
-            Dictionary of architecture parameters (in_channels, latent_dim).
+            Dictionary of architecture parameters used to reload the model.
         """
         # Check if model has the expected attributes
         if hasattr(self.model, 'in_channels') and hasattr(self.model, 'latent_dim'):
-            return {
+            arch = {
                 "in_channels": self.model.in_channels,
                 "latent_dim": self.model.latent_dim,
             }
+            hidden_dims = getattr(self.model, "hidden_dims", DEFAULT_HIDDEN_DIMS)
+            if hidden_dims != DEFAULT_HIDDEN_DIMS:
+                arch["hidden_dims"] = list(hidden_dims)
+            activation = getattr(self.model, "mean_head_activation", DEFAULT_MEAN_HEAD_ACTIVATION)
+            if activation != DEFAULT_MEAN_HEAD_ACTIVATION:
+                arch["mean_head_activation"] = activation
+            return arch
         else:
             warnings.warn(
                 f"Model {type(self.model).__name__} does not have expected "
